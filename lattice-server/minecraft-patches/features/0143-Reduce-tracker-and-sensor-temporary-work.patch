@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 21 Nov 2026 00:00:00 +0800
+Subject: [PATCH] Reduce tracker and sensor temporary work
+
+Read dynamic passenger ranges without materialising a temporary list. Keep
+independent Brain snapshots while deferring their visibility maps until queried.
+Avoid rewriting the shared sensor conditions when their range is unchanged and
+skip native scratch for known-small legacy entity sections.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 2ffb4e03d593b4cb2e30c16ba72c9917594f45f0..da34a3f5db692e01ad822b1ca3a0f9c4dd8e6d86 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1492,13 +1492,17 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider {
+-            // note: we change to List
+-            final List<Entity> passengers = (List<Entity>)entity.getIndirectPassengers();
+-            for (int i = 0, len = passengers.size(); i < len; ++i) {
+-                final Entity passenger = passengers.get(i);
+-                // note: max should be branchless
+-                range = Math.max(range, ca.spottedleaf.moonrise.common.PlatformHooks.get().modifyEntityTrackingRange(passenger, passenger.getType().clientTrackingRange() << 4));
+-            }
++            range = this.lattice$passengerRange(entity.getPassengers(), range);
+ 
+             return this.scaledRange(range);
+             // Paper end - optimise entity tracker
+         }
++
++        private int lattice$passengerRange(final List<Entity> passengers, int range) {
++            for (int i = 0, size = passengers.size(); i < size; ++i) {
++                final Entity passenger = passengers.get(i);
++                range = Math.max(range, ca.spottedleaf.moonrise.common.PlatformHooks.get()
++                    .modifyEntityTrackingRange(passenger, passenger.getType().clientTrackingRange() << 4));
++                range = this.lattice$passengerRange(passenger.getPassengers(), range);
++            }
++            return range;
++        }
+ 
+         public void updatePlayers(List<ServerPlayer> playersList) {
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensor.java b/net/minecraft/world/entity/ai/sensing/Sensor.java
+index 209b8dcfe47bcf3413d97b720490130bfbe11312..79b8e303055ed27add87d2fd078b1051b692ef1c 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensor.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensor.java
+@@ -29,3 +29,4 @@ public abstract class Sensor<E extends LivingEntity> {
+         .ignoreInvisibilityTesting();
++    private static double lattice$targetingRange = DEFAULT_TARGETING_RANGE;
+     private final int scanRate;
+     private long timeToTick;
+@@ -60,2 +61,5 @@ public abstract class Sensor<E extends LivingEntity> {
+         double attributeValue = entity.getAttributeValue(Attributes.FOLLOW_RANGE);
++        if (Double.doubleToRawLongBits(attributeValue) == Double.doubleToRawLongBits(lattice$targetingRange)) {
++            return;
++        }
+         TARGET_CONDITIONS.range(attributeValue);
+@@ -66,4 +70,5 @@ public abstract class Sensor<E extends LivingEntity> {
+         ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.range(attributeValue);
++        lattice$targetingRange = attributeValue;
+     }
+ 
+     protected abstract void doTick(ServerLevel level, E entity);
+diff --git a/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java b/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
+index fbaf790a01ab9a1a10b763df81aa40ddeba2f2a9..65d7aa022cec8fbcd79aa5e61319922279cf8df6 100644
+--- a/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
++++ b/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
+@@ -16,2 +16,3 @@ public class NearestVisibleLivingEntities {
+     private final Predicate<LivingEntity> lineOfSightTest;
++    private Object2BooleanOpenHashMap<LivingEntity> lattice$visibilityCache;
+ 
+@@ -25,6 +26,4 @@ public class NearestVisibleLivingEntities {
+-        Object2BooleanOpenHashMap<LivingEntity> map = new Object2BooleanOpenHashMap<>(nearbyEntities.size());
+-        Predicate<LivingEntity> predicate = target -> Sensor.isEntityTargetable(level, entity, target);
+-        this.lineOfSightTest = target -> map.computeIfAbsent(target, predicate);
++        this.lineOfSightTest = target -> Sensor.isEntityTargetable(level, entity, target);
+     }
+ 
+     public static NearestVisibleLivingEntities empty() {
+@@ -39,5 +38,15 @@ public class NearestVisibleLivingEntities {
+     public boolean isVisible(LivingEntity entity) {
+-        return this.lineOfSightTest.test(entity);
++        return this.lattice$isVisible(entity);
++    }
++
++    private boolean lattice$isVisible(LivingEntity entity) {
++        if (this == EMPTY) {
++            return false;
++        }
++        if (this.lattice$visibilityCache == null) {
++            this.lattice$visibilityCache = new Object2BooleanOpenHashMap<>(this.nearbyEntities.size());
++        }
++        return this.lattice$visibilityCache.computeIfAbsent(entity, this.lineOfSightTest);
+     }
+ 
+     public Optional<LivingEntity> findClosest(Predicate<LivingEntity> predicate) {
+@@ -55,3 +60,3 @@ public class NearestVisibleLivingEntities {
+-            if (predicate.test(livingEntity) && this.lineOfSightTest.test(livingEntity)) {
++            if (predicate.test(livingEntity) && this.lattice$isVisible(livingEntity)) {
+                 return Optional.of(livingEntity);
+             }
+@@ -66,4 +71,4 @@ public class NearestVisibleLivingEntities {
+-        return Iterables.filter(this.nearbyEntities, target -> predicate.test(target) && this.lineOfSightTest.test(target));
++        return Iterables.filter(this.nearbyEntities, target -> predicate.test(target) && this.lattice$isVisible(target));
+     }
+ 
+     public Stream<LivingEntity> find(Predicate<LivingEntity> predicate) {
+@@ -70,4 +75,4 @@ public class NearestVisibleLivingEntities {
+-        return this.nearbyEntities.stream().filter(target -> predicate.test(target) && this.lineOfSightTest.test(target));
++        return this.nearbyEntities.stream().filter(target -> predicate.test(target) && this.lattice$isVisible(target));
+     }
+ 
+     public boolean contains(LivingEntity entity) {
+@@ -74,4 +79,4 @@ public class NearestVisibleLivingEntities {
+-        return this.nearbyEntities.contains(entity) && this.lineOfSightTest.test(entity);
++        return this.nearbyEntities.contains(entity) && this.lattice$isVisible(entity);
+     }
+ 
+     public boolean contains(Predicate<LivingEntity> predicate) {
+@@ -79,3 +84,3 @@ public class NearestVisibleLivingEntities {
+-            if (predicate.test(livingEntity) && this.lineOfSightTest.test(livingEntity)) {
++            if (predicate.test(livingEntity) && this.lattice$isVisible(livingEntity)) {
+                 return true;
+             }
+diff --git a/net/minecraft/world/level/entity/EntitySection.java b/net/minecraft/world/level/entity/EntitySection.java
+index 450cef42475a054799d077c900ea60b731f798d6..c13b702c430d4666630819b63b02bf5f3b8cf154 100644
+--- a/net/minecraft/world/level/entity/EntitySection.java
++++ b/net/minecraft/world/level/entity/EntitySection.java
+@@ -72,4 +72,4 @@ public class EntitySection<T extends EntityAccess> {
+         } else {
+-            if (com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()) {
++            if (collection.size() >= NATIVE_AABB_MIN_ENTITIES && com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()) {
+                 NativeAabbScratchStack scratchStack = NATIVE_AABB_SCRATCH.get();
+                 NativeAabbScratch scratch = scratchStack.acquire(collection.size());

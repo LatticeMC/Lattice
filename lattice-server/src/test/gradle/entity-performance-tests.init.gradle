@@ -1,0 +1,9 @@
+gradle.projectsEvaluated {
+    gradle.rootProject.project(':lattice-server').tasks.named('test', Test) {
+        setIncludes([
+            'VecDeltaCodecCache', 'PickupQueryBounds', 'CollisionExemptions',
+            'VisibleSnapshot', 'SensorRangeCache', 'PassengerTrackingRange',
+            'EntitySectionThreshold', 'EntityPushState'
+        ].collect { "**/${it}TestSuite.class" })
+    }
+}

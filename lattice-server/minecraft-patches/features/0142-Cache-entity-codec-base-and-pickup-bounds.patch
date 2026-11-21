@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 21 Nov 2026 00:00:00 +0800
+Subject: [PATCH] Cache entity codec base and immutable pickup bounds
+
+Keep Paper's public codec base compatible with direct assignments. Skip UUID
+lookups for empty collision exemptions and retain immutable pickup regions only
+while their bounds and reach remain unchanged.
+
+diff --git a/net/minecraft/network/protocol/game/VecDeltaCodec.java b/net/minecraft/network/protocol/game/VecDeltaCodec.java
+index 81bdd9ec8d4f614e3b6a2e39e36adce1d9b3a715..2b692a6942408381cf7a8c91e826e7b4960f3934 100644
+--- a/net/minecraft/network/protocol/game/VecDeltaCodec.java
++++ b/net/minecraft/network/protocol/game/VecDeltaCodec.java
+@@ -6,3 +6,7 @@ public class VecDeltaCodec {
+     private static final double TRUNCATION_STEPS = 4096.0;
+     public Vec3 base = Vec3.ZERO; // Paper
++    private Vec3 lattice$encodedBase = Vec3.ZERO;
++    private long lattice$encodedBaseX;
++    private long lattice$encodedBaseY;
++    private long lattice$encodedBaseZ;
+ 
+@@ -31,11 +35,14 @@ public class VecDeltaCodec {
+     public long encodeX(Vec3 value) {
+-        return encode(value.x) - encode(this.base.x);
++        this.lattice$refreshEncodedBase();
++        return encode(value.x) - this.lattice$encodedBaseX;
+     }
+ 
+     public long encodeY(Vec3 value) {
+-        return encode(value.y) - encode(this.base.y);
++        this.lattice$refreshEncodedBase();
++        return encode(value.y) - this.lattice$encodedBaseY;
+     }
+ 
+     public long encodeZ(Vec3 value) {
+-        return encode(value.z) - encode(this.base.z);
++        this.lattice$refreshEncodedBase();
++        return encode(value.z) - this.lattice$encodedBaseZ;
+     }
+@@ -47,7 +54,28 @@ public class VecDeltaCodec {
+     public void setBase(Vec3 base) {
+         this.base = base;
+     }
+ 
++    // The deltas must encode this position against the current base.
++    public void setBaseFromEncodedDelta(Vec3 base, long x, long y, long z) {
++        this.lattice$refreshEncodedBase();
++        this.lattice$encodedBaseX += x;
++        this.lattice$encodedBaseY += y;
++        this.lattice$encodedBaseZ += z;
++        this.base = base;
++        this.lattice$encodedBase = base;
++    }
++
++    private void lattice$refreshEncodedBase() {
++        // Paper exposes base publicly, so writes need not go through setBase.
++        final Vec3 base = this.base;
++        if (this.lattice$encodedBase != base) {
++            this.lattice$encodedBaseX = encode(base.x);
++            this.lattice$encodedBaseY = encode(base.y);
++            this.lattice$encodedBaseZ = encode(base.z);
++            this.lattice$encodedBase = base;
++        }
++    }
++
+     public Vec3 getBase() {
+         return this.base;
+     }
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 99fa4d07659ee6906652569cfac01e0160f7db7f..d56eef29f7709a3462fec2e7e5881bebcc67a781 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -231,4 +231,4 @@ public class ServerEntity {
+                 this.sendDirtyEntityData();
+                 if (flag3) {
+-                    this.positionCodec.setBase(vec3);
++                    this.positionCodec.setBaseFromEncodedDelta(vec3, l, l1, l2);
+                 }
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index f0dd34e4d1c79f9f6e1dc067e4863fdf4eecf11a..a8a722694b365f5586d598e0aa5f70aed79f72b7 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -4182,3 +4182,4 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoint
+     public boolean canCollideWithBukkit(Entity entity) {
+-        return this.isPushable() && this.collides != this.collidableExemptions.contains(entity.getUUID());
++        return this.isPushable() && (this.collidableExemptions.isEmpty() ? this.collides
++            : this.collides != this.collidableExemptions.contains(entity.getUUID()));
+     }
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 98d0cb2a09181a000544a7b0316a08005b1235b9..daed56598989617144f91e578d51426852879cbc 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -142,2 +142,3 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashable
+     private boolean canPickUpLoot = false;
++    private com.latticemc.lattice.world.@Nullable PickupQueryBounds lattice$pickupQueryBounds;
+     private boolean persistenceRequired = false;
+@@ -567,6 +568,9 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashable
+             Vec3i pickupReach = this.getPickupReach();
++            if (this.lattice$pickupQueryBounds == null) {
++                this.lattice$pickupQueryBounds = new com.latticemc.lattice.world.PickupQueryBounds();
++            }
+ 
+             for (ItemEntity itemEntity : this.level()
+-                .getEntitiesOfClass(ItemEntity.class, this.getBoundingBox().inflate(pickupReach.getX(), pickupReach.getY(), pickupReach.getZ()))) {
++                .getEntitiesOfClass(ItemEntity.class, this.lattice$pickupQueryBounds.get(this.getBoundingBox(), pickupReach))) {
+                 if (!itemEntity.isRemoved()
+                     && !itemEntity.getItem().isEmpty()
