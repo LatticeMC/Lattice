@@ -1,0 +1,14 @@
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    server.tasks.register('entityPerformanceBenchmark', JavaExec) {
+        dependsOn server.tasks.named('testClasses')
+        classpath = server.sourceSets.test.runtimeClasspath
+        mainClass = 'com.latticemc.lattice.world.EntityPerformanceBenchmark'
+        jvmArgs '--enable-preview', '-Xms1g', '-Xmx1g'
+        systemProperty 'entityPerf.reverse', server.findProperty('entityPerf.reverse') ?: 'false'
+        systemProperty 'entityPerf.warmup', server.findProperty('entityPerf.warmup') ?: '12'
+        systemProperty 'entityPerf.samples', server.findProperty('entityPerf.samples') ?: '15'
+        systemProperty 'entityPerf.iterations', server.findProperty('entityPerf.iterations') ?: '262144'
+        workingDir temporaryDir
+    }
+}
