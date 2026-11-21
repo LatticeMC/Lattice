@@ -35,7 +35,9 @@ import org.bukkit.scheduler.BukkitTask;
  * mob spawning and the daylight cycle are pinned so the entity count stays
  * controlled; both game rules are restored on cleanup.</p>
  *
- * <p>This command only creates Bukkit entities. Test clients ("bots") must
+ * <p>The optional layout and game-rule arguments isolate dense push and loot
+ * pickup workloads. Unspecified game rules remain unchanged. This command only
+ * creates Bukkit entities. Test clients ("bots") must
  * connect through the normal network protocol, e.g.
  * {@code ActivationBenchBotRunner --bots 16}; this class never creates a
  * {@code ServerPlayer} itself.</p>
@@ -74,6 +76,10 @@ final class EntityStressCommand extends Command {
     private int targetZombies;
     private int targetVillagers;
     private int teleportTicks;
+    private Integer targetCramming;
+    private Boolean targetMobGriefing;
+    private boolean pickupItems;
+    private String layout;
     private long holdSeconds;
     private int spawnedZombies;
     private int spawnedVillagers;
@@ -88,14 +94,21 @@ final class EntityStressCommand extends Command {
 
     private boolean restoreMobSpawning;
     private boolean restoreDaylightCycle;
+    private boolean restoreMobGriefing;
     private int restoreMaxEntityCramming;
+    private boolean changedMobGriefing;
+    private boolean changedMaxEntityCramming;
+    private boolean clusteredVillagers;
+    private boolean villagerAiEnabled;
 
     EntityStressCommand(final JavaPlugin plugin) {
         super(
             "entitystress",
             "Runs a fixed-shape entity workload and cleans up automatically",
             "/entitystress <start|status|stop> "
-                + "[zombies=2000] [villagers=1000] [chunkSide=24] [holdSeconds=300] [teleportTicks=0]",
+                + "[zombies=2000] [villagers=1000] [chunkSide=24] [holdSeconds=300] "
+                + "[teleportTicks=0] [spread|cluster|cluster-ai] "
+                + "[maxCramming] [mobGriefing=true|false] [pickupItems=true|false]",
             Collections.emptyList()
         );
         this.plugin = plugin;
@@ -124,21 +137,32 @@ final class EntityStressCommand extends Command {
     }
 
     private boolean start(final CommandSender sender, final String[] args) {
-        if (args.length > 6) {
+        if (args.length > 10) {
             sender.sendMessage(this.getUsage());
             return false;
         }
         final int zombies = args.length >= 2 ? nonNegativeInt(args[1], "zombies") : DEFAULT_ZOMBIES;
-        final int requestedVillagers = args.length >= 3 ? positiveInt(args[2], "villagers") : DEFAULT_VILLAGERS;
+        final int requestedVillagers = args.length >= 3 ? nonNegativeInt(args[2], "villagers") : DEFAULT_VILLAGERS;
         final int side = args.length >= 4 ? positiveInt(args[3], "chunkSide") : DEFAULT_CHUNK_SIDE;
         final long hold = args.length >= 5 ? positiveLong(args[4], "holdSeconds") : DEFAULT_HOLD_SECONDS;
         final int teleport = args.length >= 6 ? nonNegativeInt(args[5], "teleportTicks") : DEFAULT_TELEPORT_TICKS;
+        final String layout = args.length >= 7 ? args[6].toLowerCase(Locale.ROOT) : "spread";
+        final Integer maxCramming = args.length >= 8 && !args[7].equalsIgnoreCase("default")
+            ? nonNegativeInt(args[7], "maxCramming")
+            : null;
+        final Boolean mobGriefing = args.length >= 9 && !args[8].equalsIgnoreCase("default")
+            ? parseBoolean(args[8], "mobGriefing")
+            : null;
+        final boolean pickupItems = args.length >= 10 && parseBoolean(args[9], "pickupItems");
 
         if (zombies > MAX_ENTITIES || requestedVillagers > MAX_ENTITIES) {
             throw new IllegalArgumentException("entity counts must be <= " + MAX_ENTITIES);
         }
         if (side > MAX_CHUNK_SIDE) {
             throw new IllegalArgumentException("chunkSide must be <= " + MAX_CHUNK_SIDE);
+        }
+        if (!layout.equals("spread") && !layout.equals("cluster") && !layout.equals("cluster-ai")) {
+            throw new IllegalArgumentException("layout must be spread, cluster, or cluster-ai");
         }
         if (hold > MAX_HOLD_SECONDS) {
             throw new IllegalArgumentException("holdSeconds must be <= " + MAX_HOLD_SECONDS);
@@ -155,6 +179,12 @@ final class EntityStressCommand extends Command {
         this.chunkSide = side;
         this.holdSeconds = hold;
         this.teleportTicks = teleport;
+        this.clusteredVillagers = layout.startsWith("cluster");
+        this.targetCramming = maxCramming;
+        this.targetMobGriefing = mobGriefing;
+        this.pickupItems = pickupItems;
+        this.layout = layout;
+        this.villagerAiEnabled = layout.equals("cluster-ai");
         this.spawnedZombies = 0;
         this.spawnedVillagers = 0;
         this.phase = PHASE_CHUNKS;
@@ -175,6 +205,10 @@ final class EntityStressCommand extends Command {
                 + " chunkSquare=" + side + "x" + side + " (" + ((long) side * side) + " chunks)"
                 + " holdSeconds=" + hold
                 + " teleportTicks=" + teleport
+                + " layout=" + layout
+                + " maxCramming=" + (maxCramming == null ? "unchanged" : maxCramming)
+                + " mobGriefing=" + (mobGriefing == null ? "unchanged" : mobGriefing)
+                + " pickupItems=" + pickupItems
                 + " world=" + this.world.getName()
         );
 
@@ -313,12 +347,17 @@ final class EntityStressCommand extends Command {
         // entity count cannot drift while the measurement is running.
         zombie.setRemoveWhenFarAway(false);
         zombie.setInvulnerable(true);
+        if (this.pickupItems) {
+            zombie.setCanPickupItems(true);
+        }
         this.entities.add(zombie);
         this.spawnedZombies++;
     }
 
     private void spawnVillager() {
-        final Location location = this.randomLocation();
+        final Location location = this.clusteredVillagers
+            ? this.clusterLocation(this.spawnedVillagers)
+            : this.randomLocation();
         final Entity entity = this.world.spawnEntity(
             location, EntityType.VILLAGER, CreatureSpawnEvent.SpawnReason.CUSTOM
         );
@@ -328,6 +367,12 @@ final class EntityStressCommand extends Command {
         }
         villager.setInvulnerable(true);
         villager.setRemoveWhenFarAway(false);
+        if (this.pickupItems) {
+            villager.setCanPickupItems(true);
+        }
+        if (this.clusteredVillagers && !this.villagerAiEnabled) {
+            villager.setAI(false);
+        }
         this.entities.add(villager);
         this.villagers.add(villager);
         this.spawnedVillagers++;
@@ -351,6 +396,15 @@ final class EntityStressCommand extends Command {
         return this.locationInChunk(cx, cz);
     }
 
+    private Location clusterLocation(final int index) {
+        final int width = Math.max(1, (int) Math.ceil(Math.sqrt(this.targetVillagers)));
+        final double x = this.world.getSpawnLocation().getX() + (index % width - width / 2.0D) * 0.25D;
+        final double z = this.world.getSpawnLocation().getZ() + (index / width - width / 2.0D) * 0.25D;
+        final Location location = new Location(this.world, x, 0.0D, z);
+        location.setY(this.world.getHighestBlockYAt(location) + 1);
+        return location;
+    }
+
     private Location locationInChunk(final int cx, final int cz) {
         final java.util.random.RandomGenerator random = this.seededRandom == null ? ThreadLocalRandom.current() : this.seededRandom;
         final double x = (cx << 4) + random.nextDouble() * 16.0D;
@@ -363,18 +417,27 @@ final class EntityStressCommand extends Command {
     private void pinGameRules() {
         final Boolean mobSpawning = this.world.getGameRuleValue(GameRule.DO_MOB_SPAWNING);
         final Boolean daylight = this.world.getGameRuleValue(GameRule.DO_DAYLIGHT_CYCLE);
+        final Boolean mobGriefing = this.world.getGameRuleValue(GameRule.MOB_GRIEFING);
         final Integer cramming = this.world.getGameRuleValue(GameRule.MAX_ENTITY_CRAMMING);
         this.restoreMobSpawning = mobSpawning == null || mobSpawning;
         this.restoreDaylightCycle = daylight == null || daylight;
+        this.restoreMobGriefing = mobGriefing == null || mobGriefing;
         this.restoreMaxEntityCramming = cramming == null ? 24 : cramming;
 
         // No natural spawns: the entity count must be exactly what we created.
         this.world.setGameRule(GameRule.DO_MOB_SPAWNING, false);
         // Freeze at night so zombies survive the whole hold window.
         this.world.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, false);
-        // Zombies path toward players and villagers and clump; the default
-        // cramming limit of 24 then grinds the population down mid-run.
-        this.world.setGameRule(GameRule.MAX_ENTITY_CRAMMING, 0);
+        this.changedMobGriefing = this.targetMobGriefing != null;
+        if (this.changedMobGriefing) {
+            this.world.setGameRule(GameRule.MOB_GRIEFING, this.targetMobGriefing);
+        }
+        // Zombies path toward players and villagers and clump under the
+        // configured cramming limit.
+        this.changedMaxEntityCramming = this.targetCramming != null;
+        if (this.changedMaxEntityCramming) {
+            this.world.setGameRule(GameRule.MAX_ENTITY_CRAMMING, this.targetCramming);
+        }
         this.world.setTime(18_000L);
         this.world.setStorm(false);
         this.world.setThundering(false);
@@ -386,7 +449,14 @@ final class EntityStressCommand extends Command {
         }
         this.world.setGameRule(GameRule.DO_MOB_SPAWNING, this.restoreMobSpawning);
         this.world.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, this.restoreDaylightCycle);
-        this.world.setGameRule(GameRule.MAX_ENTITY_CRAMMING, this.restoreMaxEntityCramming);
+        if (this.changedMobGriefing) {
+            this.world.setGameRule(GameRule.MOB_GRIEFING, this.restoreMobGriefing);
+            this.changedMobGriefing = false;
+        }
+        if (this.changedMaxEntityCramming) {
+            this.world.setGameRule(GameRule.MAX_ENTITY_CRAMMING, this.restoreMaxEntityCramming);
+            this.changedMaxEntityCramming = false;
+        }
     }
 
     // ---------------------------------------------------------------- cleanup
@@ -436,6 +506,10 @@ final class EntityStressCommand extends Command {
         this.spawnedVillagers = 0;
         this.phase = PHASE_CHUNKS;
         this.phaseIndex = 0;
+        this.targetCramming = null;
+        this.targetMobGriefing = null;
+        this.pickupItems = false;
+        this.layout = null;
     }
 
     // ----------------------------------------------------------------- report
@@ -460,6 +534,10 @@ final class EntityStressCommand extends Command {
             + " tickets=" + this.ticketedChunks.size()
             + " loadedChunks=" + this.loadedTicketedChunks()
             + " playersOnline=" + this.plugin.getServer().getOnlinePlayers().size()
+            + " layout=" + (this.layout == null ? "spread" : this.layout)
+            + " maxCramming=" + (this.targetCramming == null ? "unchanged" : this.targetCramming)
+            + " mobGriefing=" + (this.targetMobGriefing == null ? "unchanged" : this.targetMobGriefing)
+            + " pickupItems=" + this.pickupItems
             + " elapsedSeconds=" + String.format(Locale.ROOT, "%.3f", elapsed);
     }
 
@@ -515,6 +593,16 @@ final class EntityStressCommand extends Command {
             throw new IllegalArgumentException(name + " must be > 0");
         }
         return parsed;
+    }
+
+    private static boolean parseBoolean(final String value, final String name) {
+        if (value.equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (value.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new IllegalArgumentException(name + " must be true or false: " + value);
     }
 
     private static int parseInt(final String value, final String name) {
