@@ -216,6 +216,9 @@ public final class NativeLineOfSight {
         double fromX = mob.getX();
         double fromY = mob.getEyeY();
         double fromZ = mob.getZ();
+        int fromBlockX = Mth.floor(fromX);
+        int fromBlockY = Mth.floor(fromY);
+        int fromBlockZ = Mth.floor(fromZ);
         int candidateCount = 0;
 
         int minX = Integer.MAX_VALUE;
@@ -245,12 +248,15 @@ public final class NativeLineOfSight {
                 continue;
             }
 
-            minX = Math.min(minX, Math.min(Mth.floor(fromX), Mth.floor(toX)) - 1);
-            minY = Math.min(minY, Math.max(level.getMinY(), Math.min(Mth.floor(fromY), Mth.floor(toY)) - 1));
-            minZ = Math.min(minZ, Math.min(Mth.floor(fromZ), Mth.floor(toZ)) - 1);
-            maxX = Math.max(maxX, Math.max(Mth.floor(fromX), Mth.floor(toX)) + 1);
-            maxY = Math.max(maxY, Math.min(level.getMaxY(), Math.max(Mth.floor(fromY), Mth.floor(toY)) + 1));
-            maxZ = Math.max(maxZ, Math.max(Mth.floor(fromZ), Mth.floor(toZ)) + 1);
+            int toBlockX = Mth.floor(toX);
+            int toBlockY = Mth.floor(toY);
+            int toBlockZ = Mth.floor(toZ);
+            minX = Math.min(minX, Math.min(fromBlockX, toBlockX) - 1);
+            minY = Math.min(minY, Math.max(level.getMinY(), Math.min(fromBlockY, toBlockY) - 1));
+            minZ = Math.min(minZ, Math.min(fromBlockZ, toBlockZ) - 1);
+            maxX = Math.max(maxX, Math.max(fromBlockX, toBlockX) + 1);
+            maxY = Math.max(maxY, Math.min(level.getMaxY(), Math.max(fromBlockY, toBlockY) + 1));
+            maxZ = Math.max(maxZ, Math.max(fromBlockZ, toBlockZ) + 1);
             ++candidateCount;
         }
         if (candidateCount == 0) {

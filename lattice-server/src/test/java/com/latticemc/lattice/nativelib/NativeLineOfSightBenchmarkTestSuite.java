@@ -6,10 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.Arrays;
 import java.util.List;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -72,6 +74,32 @@ class NativeLineOfSightBenchmarkTestSuite {
         assertArrayEquals(
             new Boolean[] {null, Boolean.FALSE, null},
             NativeLineOfSight.tryHasLineOfSightBatch(mob, List.of(sameWorld, otherWorld, sameWorld)));
+    }
+
+    @Test
+    void batchPreparesAndChecksSameWorldCandidate() {
+        Assumptions.assumeTrue(
+            NativeLineOfSight.isAvailable(),
+            "native LOS library unavailable: " + LatticeNative.failureReason());
+
+        Level level = Mockito.mock(Level.class);
+        Mob mob = Mockito.mock(Mob.class);
+        Entity target = Mockito.mock(Entity.class);
+        Mockito.when(mob.level()).thenReturn(level);
+        Mockito.when(target.level()).thenReturn(level);
+        Mockito.when(mob.getX()).thenReturn(0.5D);
+        Mockito.when(mob.getEyeY()).thenReturn(64.5D);
+        Mockito.when(mob.getZ()).thenReturn(0.5D);
+        Mockito.when(target.getX()).thenReturn(8.5D);
+        Mockito.when(target.getEyeY()).thenReturn(64.5D);
+        Mockito.when(target.getZ()).thenReturn(8.5D);
+        Mockito.when(level.getMinY()).thenReturn(-64);
+        Mockito.when(level.getMaxY()).thenReturn(320);
+        Mockito.when(level.getBlockState(Mockito.any(BlockPos.class))).thenReturn(Blocks.AIR.defaultBlockState());
+
+        assertArrayEquals(
+            new Boolean[] {Boolean.TRUE},
+            NativeLineOfSight.tryHasLineOfSightBatch(mob, List.of(target)));
     }
 
     @Test
