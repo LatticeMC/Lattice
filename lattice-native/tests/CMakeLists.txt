@@ -228,6 +228,58 @@ lattice_add_test(aabb_query
              ${_entity_avx512_srcs}
              ${CMAKE_SOURCE_DIR}/src/core/cpu/detect.cpp)
 
+add_executable(lattice_benchmark_collision_sweep EXCLUDE_FROM_ALL
+    benchmark_collision_sweep.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/collision_sweep.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/collision_sweep_avx2.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/collision_sweep_avx512.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cpu/detect.cpp)
+target_include_directories(lattice_benchmark_collision_sweep PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(lattice_benchmark_collision_sweep PRIVATE lattice_baseline_flags)
+if(MSVC)
+    target_compile_options(lattice_benchmark_collision_sweep PRIVATE /W4 /permissive- /utf-8 /O2)
+else()
+    target_compile_options(lattice_benchmark_collision_sweep PRIVATE -Wall -Wextra -Wpedantic -O3)
+endif()
+if(LATTICE_ARCH_X86)
+    target_compile_definitions(lattice_benchmark_collision_sweep PRIVATE LATTICE_BENCHMARK_HAS_AVX2=1)
+    if(MSVC)
+        target_compile_options(lattice_benchmark_collision_sweep PRIVATE /arch:AVX2)
+    else()
+        target_compile_options(lattice_benchmark_collision_sweep PRIVATE -mavx2)
+    endif()
+endif()
+
+add_executable(lattice_benchmark_aabb_query EXCLUDE_FROM_ALL
+    benchmark_aabb_query.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/aabb_query.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/aabb_query_avx2.cpp
+    ${CMAKE_SOURCE_DIR}/src/world/entity/aabb_query_avx512.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cpu/detect.cpp)
+target_include_directories(lattice_benchmark_aabb_query PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(lattice_benchmark_aabb_query PRIVATE lattice_baseline_flags)
+if(MSVC)
+    target_compile_options(lattice_benchmark_aabb_query PRIVATE /W4 /permissive- /utf-8 /O2)
+else()
+    target_compile_options(lattice_benchmark_aabb_query PRIVATE -Wall -Wextra -Wpedantic -O3)
+endif()
+if(LATTICE_ARCH_X86)
+    target_compile_definitions(lattice_benchmark_aabb_query PRIVATE LATTICE_BENCHMARK_HAS_AVX2=1)
+    if(MSVC)
+        set_source_files_properties(
+            ${CMAKE_SOURCE_DIR}/src/world/entity/aabb_query_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(
+            ${CMAKE_SOURCE_DIR}/src/world/entity/aabb_query_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
+
 lattice_add_test(entity_query
     SOURCES  test_entity_query.cpp
     DEPS_SRC ${CMAKE_SOURCE_DIR}/src/world/entity/entity_query.cpp)
