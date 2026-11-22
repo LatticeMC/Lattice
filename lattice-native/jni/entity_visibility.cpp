@@ -130,6 +130,49 @@ Java_com_latticemc_lattice_nativelib_NativeEntityVisibility_nativeScanVisibility
     if (ent_xyz_p) env->ReleasePrimitiveArrayCritical(jEntityXyz, ent_xyz_p, JNI_ABORT);
 }
 
+JNIEXPORT void JNICALL
+Java_com_latticemc_lattice_nativelib_NativeEntityVisibilityBufferBenchmark_nativeScanDirect(
+        JNIEnv* env, jclass /*cls*/,
+        jobject jEntityXyz,
+        jobject jEntityRangeSq,
+        jint entityCount,
+        jobject jPlayerXyz,
+        jint playerCount,
+        jobject jVisibility) {
+    if (entityCount < 0 || playerCount < 0) {
+        lattice::jni::throw_illegal_arg(env, "lattice entity-vis direct: negative count");
+        return;
+    }
+
+    const std::size_t ec = static_cast<std::size_t>(entityCount);
+    const std::size_t pc = static_cast<std::size_t>(playerCount);
+    const std::size_t row_l = ve::row_longs(pc);
+    const std::size_t entity_xyz_bytes = ec * 3 * sizeof(double);
+    const std::size_t entity_range_bytes = ec * sizeof(double);
+    const std::size_t player_xyz_bytes = pc * 3 * sizeof(double);
+    const std::size_t visibility_bytes = ec * row_l * sizeof(std::uint64_t);
+    const auto has_capacity = [env](jobject buffer, std::size_t required) {
+        if (required == 0) return true;
+        return buffer != nullptr
+            && env->GetDirectBufferAddress(buffer) != nullptr
+            && env->GetDirectBufferCapacity(buffer) >= 0
+            && static_cast<std::uint64_t>(env->GetDirectBufferCapacity(buffer)) >= required;
+    };
+    if (!has_capacity(jEntityXyz, entity_xyz_bytes)
+            || !has_capacity(jEntityRangeSq, entity_range_bytes)
+            || !has_capacity(jPlayerXyz, player_xyz_bytes)
+            || !has_capacity(jVisibility, visibility_bytes)) {
+        lattice::jni::throw_illegal_arg(env, "lattice entity-vis direct: buffer missing, non-direct, or too short");
+        return;
+    }
+
+    const auto* entity_xyz = static_cast<const double*>(env->GetDirectBufferAddress(jEntityXyz));
+    const auto* entity_range_sq = static_cast<const double*>(env->GetDirectBufferAddress(jEntityRangeSq));
+    const auto* player_xyz = static_cast<const double*>(env->GetDirectBufferAddress(jPlayerXyz));
+    auto* visibility = static_cast<std::uint64_t*>(env->GetDirectBufferAddress(jVisibility));
+    ve::scan(entity_xyz, entity_range_sq, ec, player_xyz, pc, visibility);
+}
+
 // ---------------------------------------------------------------------------
 // NativeAabbQuery.scanIntersect
 // ---------------------------------------------------------------------------

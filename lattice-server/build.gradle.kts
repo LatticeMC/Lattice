@@ -405,6 +405,23 @@ val entityVisibilityBenchmark by tasks.registering(JavaExec::class) {
     )
 }
 
+val entityVisibilityBufferBenchmark by tasks.registering(JavaExec::class) {
+    group = "verification"
+    description = "Compare reusable heap arrays and direct buffers for the native entity visibility scan"
+    dependsOn(rootProject.tasks.named("buildLatticeNative"), tasks.processResources, tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("com.latticemc.lattice.nativelib.NativeEntityVisibilityBufferBenchmark")
+    workingDir = rootProject.layout.projectDirectory.asFile
+    jvmArgs("--enable-native-access=ALL-UNNAMED", "-Dlattice.verify=false")
+    args(
+        "--warmup=" + providers.gradleProperty("entityVisibilityBufferBenchmarkWarmup").getOrElse("5"),
+        "--samples=" + providers.gradleProperty("entityVisibilityBufferBenchmarkSamples").getOrElse("11"),
+        "--iterations=" + providers.gradleProperty("entityVisibilityBufferBenchmarkIterations").getOrElse("0"),
+        "--entities=" + providers.gradleProperty("entityVisibilityBufferBenchmarkEntities").getOrElse("512,2048,8192"),
+        "--players=" + providers.gradleProperty("entityVisibilityBufferBenchmarkPlayers").getOrElse("16,30,64,65,128"),
+    )
+}
+
 val entityVisibilityEndToEndBenchmark by tasks.registering(JavaExec::class) {
     group = "verification"
     description = "Benchmark tracked-entity visibility prefilter plus downstream update decisions"
