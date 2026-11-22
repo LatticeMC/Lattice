@@ -23,33 +23,51 @@ namespace {
     return first & second;
 }
 
-[[nodiscard]] __m512d gather8(const double* obstacles, std::size_t base,
-                               int element_offset) noexcept {
-    return _mm512_setr_pd(
-        obstacles[(base + 0) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 1) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 2) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 3) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 4) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 5) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 6) * kCollisionAabbStride + element_offset],
-        obstacles[(base + 7) * kCollisionAabbStride + element_offset]);
+template <bool SoA, bool HardwareGather>
+[[nodiscard]] __m512d load8(const double* obstacles, std::size_t base,
+                             int element_offset, std::size_t count) noexcept {
+    if constexpr (SoA) {
+        return _mm512_loadu_pd(obstacles + static_cast<std::size_t>(element_offset) * count + base);
+    } else if constexpr (HardwareGather) {
+        const __m512i offsets = _mm512_setr_epi64(0, 6, 12, 18, 24, 30, 36, 42);
+        return _mm512_i64gather_pd(offsets,
+            obstacles + base * kCollisionAabbStride + element_offset, sizeof(double));
+    } else {
+        return _mm512_setr_pd(
+            obstacles[(base + 0) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 1) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 2) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 3) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 4) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 5) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 6) * kCollisionAabbStride + element_offset],
+            obstacles[(base + 7) * kCollisionAabbStride + element_offset]);
+    }
 }
 
+template <bool SoA>
+[[nodiscard]] double obstacle_value(const double* obstacles, std::size_t index,
+                                    int field, std::size_t count) noexcept {
+    if constexpr (SoA) return obstacles[static_cast<std::size_t>(field) * count + index];
+    return obstacles[index * kCollisionAabbStride + field];
+}
+
+template <bool SoA>
 [[nodiscard]] double clamp_axis_obstacle_scalar(int axis, const double* moving,
-                                                 double desired, const double* obstacle) noexcept {
+                                                 double desired, const double* obstacles,
+                                                 std::size_t index, std::size_t count) noexcept {
     const int a1 = (axis + 1) % 3;
     const int a2 = (axis + 2) % 3;
-    if (moving[a1] - obstacle[a1 + 3] >= -kCollisionEpsilon
-        || moving[a1 + 3] - obstacle[a1] <= kCollisionEpsilon) return desired;
-    if (moving[a2] - obstacle[a2 + 3] >= -kCollisionEpsilon
-        || moving[a2 + 3] - obstacle[a2] <= kCollisionEpsilon) return desired;
+    if (moving[a1] - obstacle_value<SoA>(obstacles, index, a1 + 3, count) >= -kCollisionEpsilon
+        || moving[a1 + 3] - obstacle_value<SoA>(obstacles, index, a1, count) <= kCollisionEpsilon) return desired;
+    if (moving[a2] - obstacle_value<SoA>(obstacles, index, a2 + 3, count) >= -kCollisionEpsilon
+        || moving[a2 + 3] - obstacle_value<SoA>(obstacles, index, a2, count) <= kCollisionEpsilon) return desired;
     if (desired > 0.0) {
-        const double max_move = obstacle[axis] - moving[axis + 3];
+        const double max_move = obstacle_value<SoA>(obstacles, index, axis, count) - moving[axis + 3];
         if (max_move < -kCollisionEpsilon) return desired;
         if (max_move < desired) return max_move;
     } else if (desired < 0.0) {
-        const double max_move = obstacle[axis + 3] - moving[axis];
+        const double max_move = obstacle_value<SoA>(obstacles, index, axis + 3, count) - moving[axis];
         if (max_move > kCollisionEpsilon) return desired;
         if (max_move > desired) return max_move;
     }
@@ -58,10 +76,10 @@ namespace {
 
 } // namespace
 
-double calc_max_offset_avx512(int axis, const double* moving,
-                              double desired,
-                              const double* obstacles,
-                              std::size_t obstacle_count) noexcept {
+template <bool SoA, bool HardwareGather>
+double calc_max_offset_avx512_impl(int axis, const double* moving,
+                                   double desired, const double* obstacles,
+                                   std::size_t obstacle_count) noexcept {
     if (!moving || axis < 0 || axis > 2 || !obstacles || obstacle_count == 0) return desired;
     if (desired == 0.0) return 0.0;
 
@@ -80,12 +98,12 @@ double calc_max_offset_avx512(int axis, const double* moving,
 
     for (std::size_t chunk = 0; chunk < full; ++chunk) {
         const std::size_t base = chunk * 8;
-        const __m512d o_min_a = gather8(obstacles, base, axis);
-        const __m512d o_max_a = gather8(obstacles, base, axis + 3);
-        const __m512d o_min_b1 = gather8(obstacles, base, a1);
-        const __m512d o_max_b1 = gather8(obstacles, base, a1 + 3);
-        const __m512d o_min_b2 = gather8(obstacles, base, a2);
-        const __m512d o_max_b2 = gather8(obstacles, base, a2 + 3);
+        const __m512d o_min_a = load8<SoA, HardwareGather>(obstacles, base, axis, obstacle_count);
+        const __m512d o_max_a = load8<SoA, HardwareGather>(obstacles, base, axis + 3, obstacle_count);
+        const __m512d o_min_b1 = load8<SoA, HardwareGather>(obstacles, base, a1, obstacle_count);
+        const __m512d o_max_b1 = load8<SoA, HardwareGather>(obstacles, base, a1 + 3, obstacle_count);
+        const __m512d o_min_b2 = load8<SoA, HardwareGather>(obstacles, base, a2, obstacle_count);
+        const __m512d o_max_b2 = load8<SoA, HardwareGather>(obstacles, base, a2 + 3, obstacle_count);
         const __mmask8 overlap = overlap_mask(m_min_b1, m_max_b1, o_min_b1, o_max_b1)
             & overlap_mask(m_min_b2, m_max_b2, o_min_b2, o_max_b2);
 
@@ -113,23 +131,24 @@ double calc_max_offset_avx512(int axis, const double* moving,
         }
     }
     for (std::size_t i = full * 8; i < obstacle_count; ++i) {
-        result = clamp_axis_obstacle_scalar(axis, moving, result,
-                                            obstacles + i * kCollisionAabbStride);
+        result = clamp_axis_obstacle_scalar<SoA>(axis, moving, result, obstacles, i, obstacle_count);
     }
     return result;
 }
 
-void adjust_movement_avx512(const double* moving,
-                            double* out_movement,
-                            const double* obstacles,
-                            std::size_t obstacle_count) noexcept {
+template <bool SoA, bool HardwareGather>
+void adjust_movement_avx512_impl(const double* moving, double* out_movement,
+                                 const double* obstacles, std::size_t obstacle_count,
+                                 bool yzx_order) noexcept {
     if (!moving || !out_movement || !obstacles || obstacle_count == 0) return;
     double moved[6];
     for (int component = 0; component < 6; ++component) moved[component] = moving[component];
-    constexpr int axis_order[3] = {1, 0, 2};
+    constexpr int yxz[3] = {1, 0, 2};
+    constexpr int yzx[3] = {1, 2, 0};
+    const int* axis_order = yzx_order ? yzx : yxz;
     for (int position = 0; position < 3; ++position) {
         const int axis = axis_order[position];
-        const double offset = calc_max_offset_avx512(
+        const double offset = calc_max_offset_avx512_impl<SoA, HardwareGather>(
             axis, moved, out_movement[axis], obstacles, obstacle_count);
         out_movement[axis] = offset;
         if (offset != 0.0) {
@@ -137,6 +156,32 @@ void adjust_movement_avx512(const double* moving,
             moved[axis + 3] += offset;
         }
     }
+}
+
+double calc_max_offset_avx512(int axis, const double* moving, double desired,
+                              const double* obstacles, std::size_t obstacle_count) noexcept {
+    return calc_max_offset_avx512_impl<false, false>(
+        axis, moving, desired, obstacles, obstacle_count);
+}
+
+void adjust_movement_avx512(const double* moving, double* out_movement,
+                            const double* obstacles, std::size_t obstacle_count) noexcept {
+    adjust_movement_avx512_impl<false, false>(
+        moving, out_movement, obstacles, obstacle_count, false);
+}
+
+void adjust_movement_soa_avx512(const double* moving, double* out_movement,
+                                const double* obstacles, std::size_t obstacle_count,
+                                bool yzx_order) noexcept {
+    adjust_movement_avx512_impl<true, false>(
+        moving, out_movement, obstacles, obstacle_count, yzx_order);
+}
+
+void adjust_movement_gather_avx512(const double* moving, double* out_movement,
+                                   const double* obstacles, std::size_t obstacle_count,
+                                   bool yzx_order) noexcept {
+    adjust_movement_avx512_impl<false, true>(
+        moving, out_movement, obstacles, obstacle_count, yzx_order);
 }
 
 } // namespace lattice::world::entity

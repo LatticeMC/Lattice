@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 
 #include "jni_helper.hpp"
@@ -244,6 +245,12 @@ Java_com_latticemc_lattice_nativelib_NativeCollisionSweep_nativeAdjustMovement(
         lattice::jni::throw_illegal_arg(env, "lattice collision: negative obstacle count");
         return;
     }
+    if (static_cast<std::size_t>(obstacleCount)
+            > static_cast<std::size_t>(std::numeric_limits<jsize>::max())
+                / ve::kCollisionAabbStride) {
+        lattice::jni::throw_illegal_arg(env, "lattice collision: obstacle count too large");
+        return;
+    }
     if (env->GetArrayLength(jMoving)   < static_cast<jsize>(ve::kCollisionAabbStride) ||
         env->GetArrayLength(jMovement) < 3) {
         lattice::jni::throw_illegal_arg(env, "lattice collision: moving/movement too short");
@@ -333,6 +340,81 @@ Java_com_latticemc_lattice_nativelib_NativeCollisionSweep_nativeAdjustMovementYz
                            static_cast<std::size_t>(obstacleCount));
     env->ReleasePrimitiveArrayCritical(jObstacles, obstacles, JNI_ABORT);
     env->SetDoubleArrayRegion(jMovement, 0, 3, movement);
+}
+
+JNIEXPORT void JNICALL
+Java_com_latticemc_lattice_nativelib_NativeCollisionSweep_nativeAdjustMovementSoa(
+        JNIEnv* env, jclass /*cls*/,
+        jdoubleArray jMoving,
+        jdoubleArray jMovement,
+        jdoubleArray jObstacles,
+        jint obstacleCount,
+        jboolean yzxOrder) {
+    if (!jMoving || !jMovement || obstacleCount < 0
+            || static_cast<std::size_t>(obstacleCount)
+                > static_cast<std::size_t>(std::numeric_limits<jsize>::max()) / 6
+            || env->GetArrayLength(jMoving) < 6 || env->GetArrayLength(jMovement) < 3
+            || (obstacleCount > 0 && (!jObstacles ||
+                static_cast<std::size_t>(env->GetArrayLength(jObstacles))
+                    < static_cast<std::size_t>(obstacleCount) * 6))) {
+        lattice::jni::throw_illegal_arg(env, "lattice collision SoA: invalid arrays or count");
+        return;
+    }
+    if (obstacleCount == 0) return;
+
+    double moving[6], movement[3];
+    env->GetDoubleArrayRegion(jMoving, 0, 6, moving);
+    if (env->ExceptionCheck()) return;
+    env->GetDoubleArrayRegion(jMovement, 0, 3, movement);
+    if (env->ExceptionCheck()) return;
+    void* obstacles = env->GetPrimitiveArrayCritical(jObstacles, nullptr);
+    if (!obstacles) {
+        lattice::jni::throw_oom(env, "lattice collision SoA: pin obstacles");
+        return;
+    }
+    ve::adjust_movement_soa(moving, movement, static_cast<const double*>(obstacles),
+                            static_cast<std::size_t>(obstacleCount), yzxOrder == JNI_TRUE);
+    env->ReleasePrimitiveArrayCritical(jObstacles, obstacles, JNI_ABORT);
+    env->SetDoubleArrayRegion(jMovement, 0, 3, movement);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_latticemc_lattice_nativelib_NativeCollisionSweep_nativeAdjustMovementGather(
+        JNIEnv* env, jclass /*cls*/,
+        jdoubleArray jMoving,
+        jdoubleArray jMovement,
+        jdoubleArray jObstacles,
+        jint obstacleCount,
+        jboolean yzxOrder) {
+    if (!jMoving || !jMovement || obstacleCount < 0
+            || static_cast<std::size_t>(obstacleCount)
+                > static_cast<std::size_t>(std::numeric_limits<jsize>::max()) / 6
+            || env->GetArrayLength(jMoving) < 6 || env->GetArrayLength(jMovement) < 3
+            || (obstacleCount > 0 && (!jObstacles ||
+                static_cast<std::size_t>(env->GetArrayLength(jObstacles))
+                    < static_cast<std::size_t>(obstacleCount) * 6))) {
+        lattice::jni::throw_illegal_arg(env, "lattice collision gather: invalid arrays or count");
+        return JNI_FALSE;
+    }
+    if (obstacleCount == 0) return JNI_TRUE;
+
+    double moving[6], movement[3];
+    env->GetDoubleArrayRegion(jMoving, 0, 6, moving);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    env->GetDoubleArrayRegion(jMovement, 0, 3, movement);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    void* obstacles = env->GetPrimitiveArrayCritical(jObstacles, nullptr);
+    if (!obstacles) {
+        lattice::jni::throw_oom(env, "lattice collision gather: pin obstacles");
+        return JNI_FALSE;
+    }
+    const bool supported = ve::adjust_movement_hardware_gather(
+        moving, movement, static_cast<const double*>(obstacles),
+        static_cast<std::size_t>(obstacleCount), yzxOrder == JNI_TRUE);
+    env->ReleasePrimitiveArrayCritical(jObstacles, obstacles, JNI_ABORT);
+    if (!supported) return JNI_FALSE;
+    env->SetDoubleArrayRegion(jMovement, 0, 3, movement);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
 }
 
 // ---------------------------------------------------------------------------

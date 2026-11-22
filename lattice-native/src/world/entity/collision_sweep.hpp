@@ -76,6 +76,11 @@ void adjust_movement_scalar(const double* moving,
                             const double* obstacles,
                             std::size_t obstacle_count) noexcept;
 
+/// Experimental SoA sweep: six contiguous obstacle-coordinate planes, N doubles each.
+void adjust_movement_soa_scalar(const double* moving, double* out_movement,
+                                const double* obstacles, std::size_t obstacle_count,
+                                bool yzx_order = false) noexcept;
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 [[nodiscard]] double calc_max_offset_avx2(int axis, const double* moving,
                                           double desired,
@@ -96,6 +101,18 @@ void adjust_movement_avx512(const double* moving,
                             double* out_movement,
                             const double* obstacles,
                             std::size_t obstacle_count) noexcept;
+void adjust_movement_soa_avx2(const double* moving, double* out_movement,
+                              const double* obstacles, std::size_t obstacle_count,
+                              bool yzx_order = false) noexcept;
+void adjust_movement_soa_avx512(const double* moving, double* out_movement,
+                                const double* obstacles, std::size_t obstacle_count,
+                                bool yzx_order = false) noexcept;
+void adjust_movement_gather_avx2(const double* moving, double* out_movement,
+                                 const double* obstacles, std::size_t obstacle_count,
+                                 bool yzx_order = false) noexcept;
+void adjust_movement_gather_avx512(const double* moving, double* out_movement,
+                                   const double* obstacles, std::size_t obstacle_count,
+                                   bool yzx_order = false) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -115,6 +132,16 @@ void adjust_movement(const double* moving,
                      double* out_movement,
                      const double* obstacles,
                      std::size_t obstacle_count) noexcept;
+
+/// Experimental runtime-dispatched SoA path; production dispatch remains AoS.
+void adjust_movement_soa(const double* moving, double* out_movement,
+                         const double* obstacles, std::size_t obstacle_count,
+                         bool yzx_order = false) noexcept;
+
+/// Experimental AoS path using hardware gather when supported.
+[[nodiscard]] bool adjust_movement_hardware_gather(
+        const double* moving, double* out_movement, const double* obstacles,
+        std::size_t obstacle_count, bool yzx_order = false) noexcept;
 
 /// Runtime-dispatched YZX sweep in the original coordinate layout.
 void adjust_movement_yzx(const double* moving,

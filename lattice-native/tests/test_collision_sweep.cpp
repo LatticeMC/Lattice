@@ -1,11 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <random>
 #include <vector>
 
+#include "lattice/dispatch.hpp"
 #include "world/entity/collision_sweep.hpp"
 
 using namespace lattice::world::entity;
@@ -242,4 +244,103 @@ TEST_CASE("collision: calc_max_offset single axis matches adjust_movement") {
     // calc_max_offset on Z axis (axis=2), desired=3
     double result_z = calc_max_offset_scalar(2, moving, 3.0, obstacles, 2);
     CHECK(result_z == 3.0); // no obstacle on Z
+}
+
+TEST_CASE("collision: experimental SoA and hardware gather preserve AoS results") {
+    lattice::cpu::initialize();
+    const std::array<double, 6> moving = {-0.375, -1.25, 0.625, 0.5, 0.25, 1.125};
+    std::mt19937_64 random(20261122);
+    for (std::size_t count : {1, 3, 4, 5, 7, 8, 9, 17, 32, 33, 128}) {
+        CAPTURE(count);
+        std::vector<double> aos(count * 6);
+        std::vector<double> soa(count * 6);
+        for (std::size_t i = 0; i < count; ++i) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const double min = (static_cast<int>(random() % 65) - 32) * 0.125;
+                aos[i * 6 + axis] = min;
+                aos[i * 6 + axis + 3] = min + (1 + random() % 8) * 0.125;
+                soa[static_cast<std::size_t>(axis) * count + i] = aos[i * 6 + axis];
+                soa[static_cast<std::size_t>(axis + 3) * count + i] = aos[i * 6 + axis + 3];
+            }
+        }
+
+        for (bool yzx_order : {false, true}) {
+            CAPTURE(yzx_order);
+            for (double sign : {-1.0, 1.0}) {
+                std::array<double, 3> desired = {sign * 1.5, sign * 0.25, sign * 0.125};
+                if (yzx_order) desired[2] = sign * 2.0;
+                else desired[0] = sign * 2.0;
+                std::array<double, 3> expected = desired;
+                std::array<double, 3> soa_scalar = desired;
+                std::array<double, 3> soa_dispatch = desired;
+                double current[6];
+                std::copy(moving.begin(), moving.end(), current);
+                const int yxz[3] = {1, 0, 2};
+                const int yzx[3] = {1, 2, 0};
+                const int* order = yzx_order ? yzx : yxz;
+                for (int position = 0; position < 3; ++position) {
+                    const int axis = order[position];
+                    expected[axis] = calc_max_offset_scalar(
+                        axis, current, expected[axis], aos.data(), count);
+                    current[axis] += expected[axis];
+                    current[axis + 3] += expected[axis];
+                }
+                adjust_movement_soa_scalar(
+                    moving.data(), soa_scalar.data(), soa.data(), count, yzx_order);
+                adjust_movement_soa(
+                    moving.data(), soa_dispatch.data(), soa.data(), count, yzx_order);
+                for (int axis = 0; axis < 3; ++axis) {
+                    CHECK(std::bit_cast<std::uint64_t>(soa_scalar[axis]) ==
+                          std::bit_cast<std::uint64_t>(expected[axis]));
+                    CHECK(std::bit_cast<std::uint64_t>(soa_dispatch[axis]) ==
+                          std::bit_cast<std::uint64_t>(expected[axis]));
+                }
+
+                std::array<double, 3> gathered = desired;
+                if (adjust_movement_hardware_gather(
+                        moving.data(), gathered.data(), aos.data(), count, yzx_order)) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        CHECK(std::bit_cast<std::uint64_t>(gathered[axis]) ==
+                              std::bit_cast<std::uint64_t>(expected[axis]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("collision: experimental SoA preserves epsilon contacts and tail clamps") {
+    const std::array<double, 6> moving = {0, 0, 0, 1, 1, 1};
+    for (std::size_t count : {4, 5, 8, 9}) {
+        std::vector<double> aos(count * 6);
+        std::vector<double> soa(count * 6);
+        for (std::size_t i = 0; i < count; ++i) {
+            const double x = i + 2.0;
+            aos[i * 6] = x;
+            aos[i * 6 + 1] = -5;
+            aos[i * 6 + 2] = -5;
+            aos[i * 6 + 3] = x + 1;
+            aos[i * 6 + 4] = 5;
+            aos[i * 6 + 5] = 5;
+            for (int field = 0; field < 6; ++field) {
+                soa[static_cast<std::size_t>(field) * count + i] = aos[i * 6 + field];
+            }
+        }
+        aos[(count - 1) * 6] = 1.0 + 0.5 * kCollisionEpsilon;
+        soa[(count - 1)] = aos[(count - 1) * 6];
+        double expected[3] = {5, 0, 0};
+        double actual[3] = {5, 0, 0};
+        adjust_movement_scalar(moving.data(), expected, aos.data(), count);
+        adjust_movement_soa(moving.data(), actual, soa.data(), count);
+        CHECK(actual[0] == doctest::Approx(expected[0]).epsilon(1e-12));
+        CHECK(actual[1] == expected[1]);
+        CHECK(actual[2] == expected[2]);
+        double gathered[3] = {5, 0, 0};
+        if (adjust_movement_hardware_gather(
+                moving.data(), gathered, aos.data(), count)) {
+            CHECK(gathered[0] == doctest::Approx(expected[0]).epsilon(1e-12));
+            CHECK(gathered[1] == expected[1]);
+            CHECK(gathered[2] == expected[2]);
+        }
+    }
 }

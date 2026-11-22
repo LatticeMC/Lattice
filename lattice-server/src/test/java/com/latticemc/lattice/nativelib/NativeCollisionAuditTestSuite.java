@@ -69,6 +69,16 @@ class NativeCollisionAuditTestSuite {
         assertArrayEquals(new double[] {0, 0, 0, 1, 1, 1}, moving);
     }
 
+    @Test
+    void aosJniRejectsObstacleCountWhoseArrayLengthWouldOverflow() throws Throwable {
+        assertTrue(NativeCollisionSweep.isAvailable(), LatticeNative.failureReason());
+        MethodHandle raw = CollisionAuditBenchmark.rawSweep();
+        double[] output = {0.25, 0, 2};
+        assertThrows(IllegalArgumentException.class,
+                () -> { raw.invokeExact(new double[6], output, new double[6], Integer.MAX_VALUE); });
+        assertArrayEquals(new double[] {0.25, 0, 2}, output);
+    }
+
     private static MethodHandle rawYzx() throws ReflectiveOperationException {
         return MethodHandles.privateLookupIn(NativeCollisionSweep.class, MethodHandles.lookup()).unreflect(
                 NativeCollisionSweep.class.getDeclaredMethod("nativeAdjustMovementYzx",
@@ -118,8 +128,58 @@ class NativeCollisionAuditTestSuite {
     }
 
     @Test
+    void experimentalSoaEncodingAndNativePathsMatchOracleForBothAxisOrders() throws Throwable {
+        assertTrue(NativeCollisionSweep.isAvailable(), LatticeNative.failureReason());
+        MethodHandle raw = CollisionAuditBenchmark.rawSweep();
+        boolean gatherSupported = NativeCollisionSweep.adjustMovementExperimentalGather(
+                new double[] {0, 0, 0, 1, 1, 1}, new double[3],
+                new double[] {2, -1, -1, 3, 2, 2}, 1, false);
+        for (int count : CollisionAuditBenchmark.COUNTS) {
+            for (int axis = 0; axis < 3; ++axis) {
+                for (int sign : new int[] {-1, 1}) {
+                    for (boolean yzx : new boolean[] {false, true}) {
+                        var fixture = new CollisionAuditBenchmark.Fixture(count, axis, sign, yzx);
+                        double[] soa = NativeCollisionSweep.flattenAabbsSoa(fixture.boxes);
+                        for (int box = 0; box < count; ++box) {
+                            int base = box * NativeCollisionSweep.AABB_STRIDE;
+                            assertEquals(fixture.obstacles[base],
+                                    soa[box]);
+                            assertEquals(fixture.obstacles[base + 1],
+                                    soa[count + box]);
+                            assertEquals(fixture.obstacles[base + 2],
+                                    soa[count * 2 + box]);
+                            assertEquals(fixture.obstacles[base + 3],
+                                    soa[count * 3 + box]);
+                            assertEquals(fixture.obstacles[base + 4],
+                                    soa[count * 4 + box]);
+                            assertEquals(fixture.obstacles[base + 5],
+                                    soa[count * 5 + box]);
+                        }
+                        fixture.sweep(5, raw, 0);
+                        fixture.verifySweep(5);
+                        if (gatherSupported) {
+                            fixture.sweep(6, raw, 0);
+                            fixture.verifySweep(6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void invalidSweepInputDoesNotChangeCallerOutput() {
         double[] output = {1, 2, 3};
+        double[] moving = new double[6];
+        assertThrows(IllegalArgumentException.class,
+                () -> NativeCollisionSweep.adjustMovement(moving, output, new double[6], Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class,
+                () -> NativeCollisionSweep.adjustMovementExperimentalSoa(
+                        moving, output, new double[6], Integer.MAX_VALUE, false));
+        assertThrows(IllegalArgumentException.class,
+                () -> NativeCollisionSweep.adjustMovementExperimentalGather(
+                        moving, output, new double[6], Integer.MAX_VALUE, false));
+        assertArrayEquals(new double[] {1, 2, 3}, output);
         assertThrows(IllegalArgumentException.class,
                 () -> NativeCollisionSweep.adjustMovement(new double[5], output, new double[6], 1));
         assertArrayEquals(new double[] {1, 2, 3}, output);
@@ -199,10 +259,13 @@ class NativeCollisionAuditTestSuite {
                                 Double.doubleToLongBits(fixture.single(arm)));
                     }
                     for (int arm = 0; arm < 5; ++arm) {
-                        fixture.sweep(arm, raw, 0);
-                        fixture.verifySweep(arm);
-                        assertArrayEquals(fixture.originalMoving, fixture.moving);
-                        fixture.verifyInputs();
+                        for (boolean yzx : new boolean[] {false, true}) {
+                            var ordered = new CollisionAuditBenchmark.Fixture(count, axis, sign, yzx);
+                            ordered.sweep(arm, raw, 0);
+                            ordered.verifySweep(arm);
+                            assertArrayEquals(ordered.originalMoving, ordered.moving);
+                            ordered.verifyInputs();
+                        }
                     }
                 }
             }

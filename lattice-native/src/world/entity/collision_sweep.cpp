@@ -102,6 +102,62 @@ void adjust_movement_scalar(const double* moving,
     }
 }
 
+namespace {
+
+double calc_max_offset_soa_scalar(int axis, const double* moving,
+                                  double desired, const double* obstacles,
+                                  std::size_t obstacle_count) noexcept {
+    if (!moving || axis < 0 || axis > 2 || !obstacles || obstacle_count == 0) return desired;
+    if (desired == 0.0) return 0.0;
+    const int a1 = (axis + 1) % 3;
+    const int a2 = (axis + 2) % 3;
+    for (std::size_t index = 0; index < obstacle_count; ++index) {
+        const double* o = obstacles + index;
+        if (moving[a1] - o[static_cast<std::size_t>(a1 + 3) * obstacle_count]
+                    >= -kCollisionEpsilon
+                || moving[a1 + 3] - o[static_cast<std::size_t>(a1) * obstacle_count]
+                    <= kCollisionEpsilon) continue;
+        if (moving[a2] - o[static_cast<std::size_t>(a2 + 3) * obstacle_count]
+                    >= -kCollisionEpsilon
+                || moving[a2 + 3] - o[static_cast<std::size_t>(a2) * obstacle_count]
+                    <= kCollisionEpsilon) continue;
+        const double min = o[static_cast<std::size_t>(axis) * obstacle_count];
+        const double max = o[static_cast<std::size_t>(axis + 3) * obstacle_count];
+        if (desired > 0.0) {
+            const double gap = min - moving[axis + 3];
+            if (gap >= -kCollisionEpsilon && gap < desired) desired = gap;
+        } else {
+            const double gap = max - moving[axis];
+            if (gap <= kCollisionEpsilon && gap > desired) desired = gap;
+        }
+        if (desired == 0.0) break;
+    }
+    return desired;
+}
+
+} // namespace
+
+void adjust_movement_soa_scalar(const double* moving, double* out_movement,
+                                const double* obstacles, std::size_t obstacle_count,
+                                bool yzx_order) noexcept {
+    if (!moving || !out_movement || !obstacles || obstacle_count == 0) return;
+    double current[6];
+    for (int i = 0; i < 6; ++i) current[i] = moving[i];
+    constexpr int yxz[3] = {1, 0, 2};
+    constexpr int yzx[3] = {1, 2, 0};
+    const int* order = yzx_order ? yzx : yxz;
+    for (int position = 0; position < 3; ++position) {
+        const int axis = order[position];
+        const double adjusted = calc_max_offset_soa_scalar(
+            axis, current, out_movement[axis], obstacles, obstacle_count);
+        out_movement[axis] = adjusted;
+        if (adjusted != 0.0) {
+            current[axis] += adjusted;
+            current[axis + 3] += adjusted;
+        }
+    }
+}
+
 // ---- Runtime dispatch ------------------------------------------------------
 
 namespace {
@@ -183,6 +239,44 @@ double calc_max_offset(int axis, const double* moving,
     }
     return g_calc.load(std::memory_order_acquire)(
         axis, moving, desired, obstacles, obstacle_count);
+}
+
+void adjust_movement_soa(const double* moving, double* out_movement,
+                         const double* obstacles, std::size_t obstacle_count,
+                         bool yzx_order) noexcept {
+    if (!moving || !out_movement || !obstacles || obstacle_count == 0) return;
+    const auto& f = lattice::cpu::features();
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    if (f.avx512f) {
+        adjust_movement_soa_avx512(moving, out_movement, obstacles, obstacle_count, yzx_order);
+        return;
+    }
+    if (f.avx2) {
+        adjust_movement_soa_avx2(moving, out_movement, obstacles, obstacle_count, yzx_order);
+        return;
+    }
+#endif
+    adjust_movement_soa_scalar(moving, out_movement, obstacles, obstacle_count, yzx_order);
+}
+
+bool adjust_movement_hardware_gather(const double* moving, double* out_movement,
+                                     const double* obstacles, std::size_t obstacle_count,
+                                     bool yzx_order) noexcept {
+    if (!moving || !out_movement || !obstacles || obstacle_count == 0) return false;
+    const auto& f = lattice::cpu::features();
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    if (f.avx512f) {
+        adjust_movement_gather_avx512(moving, out_movement, obstacles, obstacle_count, yzx_order);
+        return true;
+    }
+    if (f.avx2) {
+        adjust_movement_gather_avx2(moving, out_movement, obstacles, obstacle_count, yzx_order);
+        return true;
+    }
+#else
+    (void)f;
+#endif
+    return false;
 }
 
 } // namespace lattice::world::entity

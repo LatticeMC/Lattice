@@ -59,6 +59,9 @@ public final class NativeCollisionSweep {
         if (obstacleCount < 0) {
             throw new IllegalArgumentException("negative count");
         }
+        if (obstacleCount > Integer.MAX_VALUE / AABB_STRIDE) {
+            throw new IllegalArgumentException("obstacle count too large");
+        }
         if (obstacleCount > 0 && (obstacles == null || obstacles.length < obstacleCount * AABB_STRIDE)) {
             throw new IllegalArgumentException("obstacles array too short");
         }
@@ -109,6 +112,42 @@ public final class NativeCollisionSweep {
             result[base + 5] = box.maxZ;
         }
         return result;
+    }
+
+    public static double[] flattenAabbsSoa(List<AABB> aabbs) {
+        int count = aabbs.size();
+        double[] result = new double[count * AABB_STRIDE];
+        for (int i = 0; i < count; ++i) {
+            AABB box = aabbs.get(i);
+            result[i] = box.minX;
+            result[count + i] = box.minY;
+            result[count * 2 + i] = box.minZ;
+            result[count * 3 + i] = box.maxX;
+            result[count * 4 + i] = box.maxY;
+            result[count * 5 + i] = box.maxZ;
+        }
+        return result;
+    }
+
+    public static void adjustMovementExperimentalSoa(double[] moving, double[] movement,
+                                                      double[] obstacles, int obstacleCount,
+                                                      boolean yzxOrder) {
+        validate(moving, movement, obstacles, obstacleCount);
+        if (obstacleCount > 0 && LatticeNative.isLoaded()) {
+            nativeAdjustMovementSoa(moving, movement, obstacles, obstacleCount, yzxOrder);
+            return;
+        }
+        if (obstacleCount > 0) throw new IllegalStateException("Native collision sweep is unavailable");
+    }
+
+    public static boolean adjustMovementExperimentalGather(double[] moving, double[] movement,
+                                                            double[] obstacles, int obstacleCount,
+                                                            boolean yzxOrder) {
+        validate(moving, movement, obstacles, obstacleCount);
+        if (!LatticeNative.isLoaded()) {
+            throw new IllegalStateException("Native collision sweep is unavailable");
+        }
+        return nativeAdjustMovementGather(moving, movement, obstacles, obstacleCount, yzxOrder);
     }
 
     private static double clampAxisEpsilon(int axis,
@@ -280,6 +319,9 @@ public final class NativeCollisionSweep {
         if (obstacleCount < 0) {
             throw new IllegalArgumentException("negative obstacle count");
         }
+        if (obstacleCount > Integer.MAX_VALUE / AABB_STRIDE) {
+            throw new IllegalArgumentException("obstacle count too large");
+        }
         if (obstacleCount > 0 && (obstacles == null || obstacles.length < obstacleCount * AABB_STRIDE)) {
             throw new IllegalArgumentException("obstacles array too short");
         }
@@ -296,6 +338,20 @@ public final class NativeCollisionSweep {
             double[] movement,
             double[] obstacles,
             int obstacleCount);
+
+    private static native void nativeAdjustMovementSoa(
+            double[] moving,
+            double[] movement,
+            double[] obstacles,
+            int obstacleCount,
+            boolean yzxOrder);
+
+    private static native boolean nativeAdjustMovementGather(
+            double[] moving,
+            double[] movement,
+            double[] obstacles,
+            int obstacleCount,
+            boolean yzxOrder);
 
     private static native double nativeCalcMaxOffset(
             int axis,

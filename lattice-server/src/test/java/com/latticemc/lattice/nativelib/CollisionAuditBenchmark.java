@@ -20,7 +20,8 @@ public final class CollisionAuditBenchmark {
     static final int[] COUNTS = {1, 4, 7, 8, 32, 128};
     private static final String[] SINGLE_ARMS = {"production-route", "encoded-native", "java-list"};
     private static final String[] SWEEP_ARMS =
-            {"flatten-native", "wrapper-native", "encoded-native", "java-sweep", "legacy-wrapper"};
+            {"flatten-native", "wrapper-native", "encoded-native", "java-sweep", "legacy-wrapper",
+                    "soa-encode-native", "gather-encode-native"};
     private static volatile long sink;
 
     private CollisionAuditBenchmark() {}
@@ -41,49 +42,67 @@ public final class CollisionAuditBenchmark {
         bean.setThreadAllocatedMemoryEnabled(true);
         long threadId = Thread.currentThread().threadId();
         MethodHandle rawSweep = rawSweep();
+        boolean gatherSupported = NativeCollisionSweep.adjustMovementExperimentalGather(
+                new double[] {0, 0, 0, 1, 1, 1}, new double[3],
+                new double[] {2, -1, -1, 3, 2, 2}, 1, false);
+        String[] sweepArms = gatherSupported ? SWEEP_ARMS : Arrays.copyOf(SWEEP_ARMS, SWEEP_ARMS.length - 1);
         ArrayList<Sample> measurements = new ArrayList<>();
         int scenarios = 0;
         for (boolean sweep : new boolean[] {false, true}) {
-            String[] arms = sweep ? SWEEP_ARMS : SINGLE_ARMS;
+            String[] arms = sweep ? sweepArms : SINGLE_ARMS;
             for (int count : COUNTS) {
                 for (int axis = 0; axis < 3; ++axis) {
                     for (int sign : new int[] {-1, 1}) {
-                        Fixture fixture = new Fixture(count, axis, sign);
-                        for (int sample = -warmup; sample < samples; ++sample) {
-                            int first = Math.floorMod(sample + warmup, arms.length);
-                            for (int offset = 0; offset < arms.length; ++offset) {
-                                int arm = (first + offset) % arms.length;
-                                long allocationStart = bean.getThreadAllocatedBytes(threadId);
-                                if (allocationStart < 0) throw new IllegalStateException("Allocation counter unavailable");
-                                long before = System.nanoTime();
-                                long checksum = 0;
-                                for (int round = 0; round < rounds; ++round) {
-                                    double value = sweep ? fixture.sweep(arm, rawSweep, round % 3) : fixture.single(arm);
-                                    checksum += Double.doubleToLongBits(value);
-                                }
-                                long elapsed = System.nanoTime() - before;
-                                long allocated = bean.getThreadAllocatedBytes(threadId) - allocationStart;
-                                sink = checksum;
-                                fixture.verifyInputs();
-                                long expectedChecksum = 0;
-                                for (int round = 0; round < rounds; ++round) {
-                                    double expected = sweep ? fixture.expectedSweep[round % 3] : fixture.expectedSingle;
-                                    expectedChecksum += Double.doubleToLongBits(expected);
-                                }
-                                if (checksum != expectedChecksum) throw new AssertionError("Batch checksum mismatch");
-                                if (sweep) fixture.verifySweep(arm);
-                                else if (Double.doubleToLongBits(fixture.lastSingle)
-                                        != Double.doubleToLongBits(fixture.expectedSingle)) {
-                                    throw new AssertionError("Single-axis oracle mismatch");
-                                }
-                                if (elapsed < 0 || allocated < 0) throw new AssertionError("Invalid counter delta");
-                                if (sample >= 0) {
-                                    measurements.add(new Sample(sweep ? "sweep" : "single", count, axis, sign,
-                                            fixture.swapAxes, arms[arm], sample, rounds, elapsed, allocated, checksum));
+                        for (boolean yzx : (sweep ? new boolean[] {false, true} : new boolean[] {false})) {
+                            Fixture fixture = new Fixture(count, axis, sign, yzx);
+                            for (int sample = -warmup; sample < samples; ++sample) {
+                                int first = Math.floorMod(sample + warmup, arms.length);
+                                for (int offset = 0; offset < arms.length; ++offset) {
+                                    int arm = (first + offset) % arms.length;
+                                    long allocationStart = bean.getThreadAllocatedBytes(threadId);
+                                    if (allocationStart < 0) {
+                                        throw new IllegalStateException("Allocation counter unavailable");
+                                    }
+                                    long before = System.nanoTime();
+                                    long checksum = 0;
+                                    for (int round = 0; round < rounds; ++round) {
+                                        double value = sweep
+                                                ? fixture.sweep(arm, rawSweep, round % 3)
+                                                : fixture.single(arm);
+                                        checksum += Double.doubleToLongBits(value);
+                                    }
+                                    long elapsed = System.nanoTime() - before;
+                                    long allocated = bean.getThreadAllocatedBytes(threadId) - allocationStart;
+                                    sink = checksum;
+                                    fixture.verifyInputs();
+                                    long expectedChecksum = 0;
+                                    for (int round = 0; round < rounds; ++round) {
+                                        double expected = sweep
+                                                ? fixture.expectedSweep[round % 3]
+                                                : fixture.expectedSingle;
+                                        expectedChecksum += Double.doubleToLongBits(expected);
+                                    }
+                                    if (checksum != expectedChecksum) {
+                                        throw new AssertionError("Batch checksum mismatch");
+                                    }
+                                    if (sweep) {
+                                        fixture.verifySweep(arm);
+                                    } else if (Double.doubleToLongBits(fixture.lastSingle)
+                                            != Double.doubleToLongBits(fixture.expectedSingle)) {
+                                        throw new AssertionError("Single-axis oracle mismatch");
+                                    }
+                                    if (elapsed < 0 || allocated < 0) {
+                                        throw new AssertionError("Invalid counter delta");
+                                    }
+                                    if (sample >= 0) {
+                                        measurements.add(new Sample(sweep ? "sweep" : "single", count, axis, sign,
+                                                fixture.swapAxes, arms[arm], sample, rounds, elapsed,
+                                                allocated, checksum));
+                                    }
                                 }
                             }
+                            ++scenarios;
                         }
-                        ++scenarios;
                     }
                 }
             }
@@ -92,7 +111,8 @@ public final class CollisionAuditBenchmark {
                 ProcessHandle.current().pid(), SEED, warmup, samples, rounds, scenarios, "passed", measurements);
         Files.writeString(output, new GsonBuilder().setPrettyPrinting().create().toJson(report),
                 StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-        System.out.println("collision-audit-complete scenarios=" + scenarios + " parity=passed output=" + output);
+        System.out.println("collision-audit-complete scenarios=" + scenarios + " gather="
+                + (gatherSupported ? "supported" : "unsupported") + " parity=passed output=" + output);
     }
 
     static MethodHandle rawSweep() throws ReflectiveOperationException {
@@ -122,10 +142,16 @@ public final class CollisionAuditBenchmark {
         double lastSingle;
 
         Fixture(int count, int axis, int sign) {
+            this(count, axis, sign, false);
+        }
+
+        Fixture(int count, int axis, int sign, boolean yzxOrder) {
             this.axis = axis;
             desired = new double[] {sign * 0.375, sign * 0.25, sign * 0.125};
             desired[axis] = sign * 1.5;
-            swapAxes = Math.abs(desired[0]) < Math.abs(desired[2]);
+            if (yzxOrder) desired[2] = sign * Math.max(2.0, Math.abs(desired[0]) + 1.0);
+            else desired[0] = sign * Math.max(2.0, Math.abs(desired[2]) + 1.0);
+            swapAxes = yzxOrder;
             Random random = new Random(SEED + count * 31L + axis * 7L + sign);
             ArrayList<AABB> input = new ArrayList<>();
             for (int i = 0; i < count; ++i) {
@@ -180,6 +206,16 @@ public final class CollisionAuditBenchmark {
                 NativeCollisionSweep.javaAdjustMovementVanilla(moving, movement, obstacles, boxes.size());
             } else if (arm == 4) {
                 legacyAdjustMovement(rawSweep, moving, movement, obstacles, boxes.size());
+            } else if (arm == 5) {
+                double[] encoded = NativeCollisionSweep.flattenAabbsSoa(boxes);
+                NativeCollisionSweep.adjustMovementExperimentalSoa(
+                        moving, movement, encoded, boxes.size(), swapAxes);
+            } else if (arm == 6) {
+                double[] encoded = NativeCollisionSweep.flattenAabbs(boxes);
+                if (!NativeCollisionSweep.adjustMovementExperimentalGather(
+                        moving, movement, encoded, boxes.size(), swapAxes)) {
+                    throw new IllegalStateException("Hardware gather became unavailable during benchmark");
+                }
             } else {
                 throw new IllegalArgumentException("Unknown sweep arm");
             }
