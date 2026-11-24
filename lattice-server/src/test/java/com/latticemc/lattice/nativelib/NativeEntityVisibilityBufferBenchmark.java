@@ -1,9 +1,11 @@
 package com.latticemc.lattice.nativelib;
 
+import com.sun.management.ThreadMXBean;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.DoubleBuffer;
 import java.nio.LongBuffer;
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Locale;
 
@@ -12,7 +14,7 @@ import java.util.Locale;
  * Preparation and bitmap replay are included in the end-to-end numbers.
  */
 public final class NativeEntityVisibilityBufferBenchmark {
-    private static final int[] ENTITY_COUNTS = {512, 2048, 8192};
+    private static final int[] ENTITY_COUNTS = {1, 512, 2048, 8192};
     private static final int[] PLAYER_COUNTS = {16, 30, 64, 65, 128};
     private static volatile long blackhole;
 
@@ -29,9 +31,16 @@ public final class NativeEntityVisibilityBufferBenchmark {
             LatticeNative.cpuSummary(), config.warmup, config.samples,
             config.iterations == 0 ? "adaptive" : config.iterations);
         System.out.printf("entities=%s players=%s%n", Arrays.toString(config.entities), Arrays.toString(config.players));
+        final ThreadMXBean allocationBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        if (!allocationBean.isThreadAllocatedMemorySupported()) {
+            throw new IllegalStateException("Thread allocation counter unavailable");
+        }
+        allocationBean.setThreadAllocatedMemoryEnabled(true);
+        final long threadId = Thread.currentThread().threadId();
         System.out.println("N,P,distribution,iterations,heap-total-p50-us,heap-total-p95-us,direct-total-p50-us,"
             + "direct-total-p95-us,total-speedup-p50,heap-scan-p50-us,direct-scan-p50-us,scan-speedup-p50,"
-            + "heap-array-bytes,direct-buffer-bytes,parity");
+            + "heap-array-bytes,direct-buffer-bytes,fresh-heap-total-p50-us,fresh-heap-total-p95-us,"
+            + "reuse-speedup-p50,fresh-heap-bytes-per-op,parity");
 
         for (final int entityCount : config.entities) {
             for (final int playerCount : config.players) {
@@ -44,15 +53,20 @@ public final class NativeEntityVisibilityBufferBenchmark {
                         ? Math.max(1, Math.min(128, 500_000 / (entityCount * playerCount)))
                         : config.iterations;
                     final Result result = measure(fixture, heap, direct, config.warmup, config.samples, iterations);
+                    final FreshHeapResult freshHeap = measureFreshHeap(
+                        fixture, heap, config.warmup, config.samples, iterations, allocationBean, threadId);
                     System.out.printf(Locale.ROOT,
-                        "%d,%d,%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,ok%n",
+                        "%d,%d,%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,"
+                            + "%.3f,%.3f,%.3f,%.1f,ok%n",
                         entityCount, playerCount, distribution.label, iterations,
                         result.heap.p50 / 1_000.0D, result.heap.p95 / 1_000.0D,
                         result.direct.p50 / 1_000.0D, result.direct.p95 / 1_000.0D,
                         result.heap.p50 / result.direct.p50,
                         result.heapScanP50 / 1_000.0D, result.directScanP50 / 1_000.0D,
                         result.heapScanP50 / result.directScanP50,
-                        fixture.heapPayloadBytes(), fixture.directPayloadBytes());
+                        fixture.heapPayloadBytes(), fixture.directPayloadBytes(),
+                        freshHeap.freshStats.p50 / 1_000.0D, freshHeap.freshStats.p95 / 1_000.0D,
+                        freshHeap.freshStats.p50 / freshHeap.reusedStats.p50, freshHeap.bytesPerOperation);
                 }
             }
         }
@@ -116,6 +130,51 @@ public final class NativeEntityVisibilityBufferBenchmark {
         scratch.prepare(fixture);
         final long start = System.nanoTime();
         for (int i = 0; i < iterations; ++i) scratch.scan(fixture);
+        return System.nanoTime() - start;
+    }
+
+    private static FreshHeapResult measureFreshHeap(final Fixture fixture, final Scratch reused,
+                                                    final int warmup, final int samples, final int iterations,
+                                                    final ThreadMXBean bean, final long threadId) {
+        for (int i = 0; i < warmup; ++i) {
+            if ((i & 1) == 0) {
+                timed(fixture, reused, iterations);
+                timedFreshHeap(fixture, iterations);
+            } else {
+                timedFreshHeap(fixture, iterations);
+                timed(fixture, reused, iterations);
+            }
+        }
+        final long[] freshTimes = new long[samples];
+        final long[] reusedTimes = new long[samples];
+        long allocatedBytes = 0L;
+        for (int sample = 0; sample < samples; ++sample) {
+            if ((sample & 1) == 0) {
+                reusedTimes[sample] = timed(fixture, reused, iterations);
+                final long allocationStart = bean.getThreadAllocatedBytes(threadId);
+                freshTimes[sample] = timedFreshHeap(fixture, iterations);
+                allocatedBytes += bean.getThreadAllocatedBytes(threadId) - allocationStart;
+            } else {
+                final long allocationStart = bean.getThreadAllocatedBytes(threadId);
+                freshTimes[sample] = timedFreshHeap(fixture, iterations);
+                allocatedBytes += bean.getThreadAllocatedBytes(threadId) - allocationStart;
+                reusedTimes[sample] = timed(fixture, reused, iterations);
+            }
+        }
+        return new FreshHeapResult(stats(freshTimes, iterations), stats(reusedTimes, iterations),
+            (double) allocatedBytes / ((long) samples * iterations));
+    }
+
+    private static long timedFreshHeap(final Fixture fixture, final int iterations) {
+        long checksum = blackhole;
+        final long start = System.nanoTime();
+        for (int iteration = 0; iteration < iterations; ++iteration) {
+            final Scratch scratch = new Scratch(fixture, false);
+            scratch.prepare(fixture);
+            scratch.scan(fixture);
+            checksum = 31L * checksum + scratch.replay(fixture);
+        }
+        blackhole = checksum;
         return System.nanoTime() - start;
     }
 
@@ -306,6 +365,7 @@ public final class NativeEntityVisibilityBufferBenchmark {
 
     private record Stats(double p50, double p95) {}
     private record Result(Stats heap, Stats direct, double heapScanP50, double directScanP50) {}
+    private record FreshHeapResult(Stats freshStats, Stats reusedStats, double bytesPerOperation) {}
 
     private record Config(int warmup, int samples, int iterations, int[] entities, int[] players) {
         private static Config parse(final String[] args) {
