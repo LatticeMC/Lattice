@@ -3,6 +3,7 @@ package org.purpurmc.testplugin;
 import java.util.Locale;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -11,6 +12,7 @@ public class TestPlugin extends JavaPlugin implements Listener {
     private ItemBenchmarkCommand itemBenchmark;
     private EntityActivationBenchmarkCommand entityActivationBenchmark;
     private EntityStressCommand entityStress;
+    private VisibilityBenchmarkCommand visibilityBenchmark;
     private BrainPoiBenchmarkCommand brainPoiBenchmark;
 
     @Override
@@ -20,6 +22,13 @@ public class TestPlugin extends JavaPlugin implements Listener {
         this.itemBenchmark = new ItemBenchmarkCommand(this);
         this.entityActivationBenchmark = new EntityActivationBenchmarkCommand(this);
         this.entityStress = new EntityStressCommand(this);
+        this.getServer().getPluginManager().registerEvents(new Listener() {
+            @EventHandler
+            public void onEntityRemove(final EntityRemoveEvent event) {
+                TestPlugin.this.entityStress.recordRemoval(event);
+            }
+        }, this);
+        this.visibilityBenchmark = new VisibilityBenchmarkCommand(this, this.entityStress);
         this.getServer().getCommandMap().register(
             this.getName().toLowerCase(Locale.ROOT),
             this.pathfinderBenchmark
@@ -35,6 +44,10 @@ public class TestPlugin extends JavaPlugin implements Listener {
         this.getServer().getCommandMap().register(
             this.getName().toLowerCase(Locale.ROOT),
             this.entityStress
+        );
+        this.getServer().getCommandMap().register(
+            this.getName().toLowerCase(Locale.ROOT),
+            this.visibilityBenchmark
         );
         if (Boolean.getBoolean("lattice.schedulingBenchmark")) {
             final SchedulingBenchmarkCommand benchmark = new SchedulingBenchmarkCommand(this);

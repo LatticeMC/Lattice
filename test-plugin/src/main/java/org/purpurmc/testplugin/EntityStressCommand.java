@@ -2,12 +2,15 @@ package org.purpurmc.testplugin;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
+import java.util.UUID;
 import org.bukkit.Chunk;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
@@ -16,10 +19,10 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
-import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.entity.CreatureSpawnEvent;
+import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -64,6 +67,8 @@ final class EntityStressCommand extends Command {
     private final List<Villager> villagers = new ArrayList<>();
     private final List<Chunk> ticketedChunks = new ArrayList<>();
     private final Set<Long> ticketedChunkKeys = new HashSet<>();
+    private final Set<UUID> workloadEntityIds = new HashSet<>();
+    private final Map<EntityType, EnumMap<EntityRemoveEvent.Cause, Integer>> removals = new EnumMap<>(EntityType.class);
 
     private BukkitTask prepareTask;
     private BukkitTask teleportTask;
@@ -107,7 +112,7 @@ final class EntityStressCommand extends Command {
             "Runs a fixed-shape entity workload and cleans up automatically",
             "/entitystress <start|status|stop> "
                 + "[zombies=2000] [villagers=1000] [chunkSide=24] [holdSeconds=300] "
-                + "[teleportTicks=0] [spread|cluster|cluster-ai] "
+                + "[teleportTicks=0] [spread|cluster|cluster-ai|cluster-static] "
                 + "[maxCramming] [mobGriefing=true|false] [pickupItems=true|false]",
             Collections.emptyList()
         );
@@ -161,8 +166,9 @@ final class EntityStressCommand extends Command {
         if (side > MAX_CHUNK_SIDE) {
             throw new IllegalArgumentException("chunkSide must be <= " + MAX_CHUNK_SIDE);
         }
-        if (!layout.equals("spread") && !layout.equals("cluster") && !layout.equals("cluster-ai")) {
-            throw new IllegalArgumentException("layout must be spread, cluster, or cluster-ai");
+        if (!layout.equals("spread") && !layout.equals("cluster")
+            && !layout.equals("cluster-ai") && !layout.equals("cluster-static")) {
+            throw new IllegalArgumentException("layout must be spread, cluster, cluster-ai, or cluster-static");
         }
         if (hold > MAX_HOLD_SECONDS) {
             throw new IllegalArgumentException("holdSeconds must be <= " + MAX_HOLD_SECONDS);
@@ -347,10 +353,14 @@ final class EntityStressCommand extends Command {
         // entity count cannot drift while the measurement is running.
         zombie.setRemoveWhenFarAway(false);
         zombie.setInvulnerable(true);
+        if (this.layout.equals("cluster-static")) {
+            zombie.setAI(false);
+        }
         if (this.pickupItems) {
             zombie.setCanPickupItems(true);
         }
         this.entities.add(zombie);
+        this.workloadEntityIds.add(zombie.getUniqueId());
         this.spawnedZombies++;
     }
 
@@ -374,6 +384,7 @@ final class EntityStressCommand extends Command {
             villager.setAI(false);
         }
         this.entities.add(villager);
+        this.workloadEntityIds.add(villager.getUniqueId());
         this.villagers.add(villager);
         this.spawnedVillagers++;
     }
@@ -486,6 +497,8 @@ final class EntityStressCommand extends Command {
         }
         this.entities.clear();
         this.villagers.clear();
+        this.workloadEntityIds.clear();
+        this.removals.clear();
 
         for (final Chunk chunk : this.ticketedChunks) {
             try {
@@ -529,6 +542,7 @@ final class EntityStressCommand extends Command {
             + " targetVillagers=" + this.targetVillagers
             + " spawnedVillagers=" + this.spawnedVillagers
             + " live=" + this.liveCount()
+            + this.benchmarkPopulationStatus()
             + " worldEntities=" + (this.world == null ? 0 : this.world.getEntityCount())
             + " chunkSquare=" + this.chunkSide + "x" + this.chunkSide
             + " tickets=" + this.ticketedChunks.size()
@@ -567,6 +581,58 @@ final class EntityStressCommand extends Command {
             }
         }
         return live;
+    }
+
+    private int liveCount(final EntityType type) {
+        int live = 0;
+        for (final Entity entity : this.entities) {
+            if (entity.getType() == type && entity.isValid()) {
+                live++;
+            }
+        }
+        return live;
+    }
+
+    private String removalSummary() {
+        if (this.removals.isEmpty()) {
+            return "none";
+        }
+        final StringBuilder summary = new StringBuilder();
+        for (final Map.Entry<EntityType, EnumMap<EntityRemoveEvent.Cause, Integer>> entityEntry : this.removals.entrySet()) {
+            for (final Map.Entry<EntityRemoveEvent.Cause, Integer> causeEntry : entityEntry.getValue().entrySet()) {
+                if (!summary.isEmpty()) {
+                    summary.append(',');
+                }
+                summary.append(entityEntry.getKey().name().toLowerCase(Locale.ROOT))
+                    .append(':')
+                    .append(causeEntry.getKey().name().toLowerCase(Locale.ROOT))
+                    .append('=')
+                    .append(causeEntry.getValue());
+            }
+        }
+        return summary.toString();
+    }
+
+    int benchmarkLiveCount() {
+        return this.liveCount();
+    }
+
+    int benchmarkLiveCount(final EntityType type) {
+        return this.liveCount(type);
+    }
+
+    void recordRemoval(final EntityRemoveEvent event) {
+        if (!this.workloadEntityIds.contains(event.getEntity().getUniqueId())) {
+            return;
+        }
+        this.removals.computeIfAbsent(event.getEntityType(), ignored -> new EnumMap<>(EntityRemoveEvent.Cause.class))
+            .merge(event.getCause(), 1, Integer::sum);
+    }
+
+    String benchmarkPopulationStatus() {
+        return " liveZombies=" + this.liveCount(EntityType.ZOMBIE)
+            + " liveVillagers=" + this.liveCount(EntityType.VILLAGER)
+            + " removals=" + this.removalSummary();
     }
 
     // ------------------------------------------------------------------ parse
