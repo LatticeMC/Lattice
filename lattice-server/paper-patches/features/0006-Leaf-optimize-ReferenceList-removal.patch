@@ -1,0 +1,28 @@
+From bcc32a8f4cbd450a3e10259936a42acb6996d1a3 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 07:22:22 +0800
+Subject: [PATCH] Leaf 0052: optimize ReferenceList removal
+
+Adapted from Leaf 0052 "optimise ReferenceList" by Taiyou06 <kaandindar21@gmail.com>.
+Original license: GPL-3.0-only.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/paper-patches/features/0052-optimise-ReferenceList.patch
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+index 2e876b9..f180e38 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/list/ReferenceList.java
+@@ -49,12 +49,12 @@ public final class ReferenceList<E> implements Iterable<E> {
+ 
+         // move the object at the end to this index
+         final int endIndex = --this.count;
+-        final E end = (E)this.references[endIndex];
+         if (index != endIndex) {
++            final E end = (E)this.references[endIndex];
+             // not empty after this call
+             this.referenceToIndex.put(end, index); // update index
++            this.references[index] = end;
+         }
+-        this.references[index] = end;
+         this.references[endIndex] = null;
+ 
+         return true;
