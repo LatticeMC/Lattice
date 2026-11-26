@@ -5,32 +5,6 @@ Subject: [PATCH] docs(provenance): pin Leaf source URLs
 
 provenance-only URL pin
 
-diff --git a/net/minecraft/world/entity/ai/behavior/SetLookAndInteract.java b/net/minecraft/world/entity/ai/behavior/SetLookAndInteract.java
-index dbe71eab0b271e492df0a420ec196d27fac80c6f..fde50a3988668892b5a492d950125318ad1dbc08 100644
---- a/net/minecraft/world/entity/ai/behavior/SetLookAndInteract.java
-+++ b/net/minecraft/world/entity/ai/behavior/SetLookAndInteract.java
-@@ -22,7 +22,7 @@ public class SetLookAndInteract {
-                         // Lattice start - Leaf: optimize SetLookAndInteract and NearestVisibleLivingEntities
-                         // Adapted from Leaf by Taiyou06 <kaandindar21@gmail.com>
-                         // Original license: MIT
--                        // Source: https://github.com/Winds-Studio/Leaf/blob/ver/26.2/leaf-server/minecraft-patches/features/0195-Optimize-SetLookAndInteract-and-NearestVisibleLiving.patch
-+                        // Source: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0195-Optimize-SetLookAndInteract-and-NearestVisibleLiving.patch
-                         Optional<LivingEntity> optional = instance.<NearestVisibleLivingEntities>get(nearestVisibleLivingEntities)
-                             .findClosest(nearEntity -> entityType.equals(nearEntity.getType()) && nearEntity.distanceToSqr(entity) <= i);
-                         // Lattice end - Leaf: optimize SetLookAndInteract and NearestVisibleLivingEntities
-diff --git a/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java b/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
-index 3e1176bdddde62a56ed24755306978ec0296ff26..1d9e1c6567be11e32e7d45ec3423593bb4561204 100644
---- a/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
-+++ b/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
-@@ -43,7 +43,7 @@ public class NearestVisibleLivingEntities {
-         // Lattice start - Leaf: optimize SetLookAndInteract and NearestVisibleLivingEntities
-         // Adapted from Leaf by Taiyou06 <kaandindar21@gmail.com>
-         // Original license: MIT
--        // Source: https://github.com/Winds-Studio/Leaf/blob/ver/26.2/leaf-server/minecraft-patches/features/0195-Optimize-SetLookAndInteract-and-NearestVisibleLiving.patch
-+        // Source: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0195-Optimize-SetLookAndInteract-and-NearestVisibleLiving.patch
-         if (this.nearbyEntities.isEmpty()) {
-             return Optional.empty();
-         }
 diff --git a/net/minecraft/world/entity/ai/sensing/VillagerBabiesSensor.java b/net/minecraft/world/entity/ai/sensing/VillagerBabiesSensor.java
 index 0be8f37bd656506fd9d453856163ea854ca6a469..ddfe91f531d32f63bd29cff5ac8e7f42318313cd 100644
 --- a/net/minecraft/world/entity/ai/sensing/VillagerBabiesSensor.java
