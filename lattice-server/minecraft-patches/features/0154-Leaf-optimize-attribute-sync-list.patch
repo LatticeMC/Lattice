@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: avoid stream allocation for syncable attributes
+
+Based on the getSyncableAttributes() loop in Leaf patch
+0159-optimize-attribute.patch by hayanesuru <hayanesuru@outlook.jp>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0159-optimize-attribute.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+Only the direct snapshot loop is ported. Leaf's accompanying custom
+attribute containers, constructor-order IDs, dirty-set lifecycle changes, and
+Purpur behavior changes are intentionally excluded because Lattice retains
+Paper's runtime attribute registration and current API behavior.
+
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -8,7 +8,6 @@ import java.util.Collection;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+-import java.util.stream.Collectors;
+ import net.minecraft.core.Holder;
+ import net.minecraft.resources.Identifier;
+ import org.jspecify.annotations.Nullable;
+@@ -45,7 +44,15 @@ public class AttributeMap {
+     }
+ 
+     public Collection<AttributeInstance> getSyncableAttributes() {
+-        return this.attributes.values().stream().filter(instance -> instance.getAttribute().value().isClientSyncable() && (entity == null || entity.shouldSendAttribute(instance.getAttribute().value()))).collect(Collectors.toList()); // Purpur - Ridables
++        List<AttributeInstance> syncableAttributes = new ArrayList<>(this.attributes.size());
++        for (AttributeInstance instance : this.attributes.values()) {
++            Attribute attribute = instance.getAttribute().value();
++            if (attribute.isClientSyncable() && (this.entity == null || this.entity.shouldSendAttribute(attribute))) { // Purpur - Ridables
++                syncableAttributes.add(instance);
++            }
++        }
++
++        return syncableAttributes;
+     }
+ 
+     public @Nullable AttributeInstance getInstance(Holder<Attribute> attribute) {
