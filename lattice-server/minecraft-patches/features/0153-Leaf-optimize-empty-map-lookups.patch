@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: canonicalize empty entity passenger lists
+
+Based on Leaf patch 0286-Optimize-map-lookups-with-isEmpty-check.patch by
+OverwriteMC <artyom030803@gmail.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0286-Optimize-map-lookups-with-isEmpty-check.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+The empty passenger list is explicitly canonicalized at initialization and after
+the final dismount, so identity checks do not depend on Guava implementation
+details. Lattice already has the equivalent empty collidable-exemption fast path,
+so that unrelated hunk is intentionally omitted.
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 5bda24727a5d0f67774611c2582c019d432eb25e..786de5f919e8c32faf5bb5f3bca56d3ec8d7d502 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -257,7 +257,8 @@
+     private boolean requiresPrecisePosition;
+     private int id = ENTITY_COUNTER.incrementAndGet();
+     public boolean blocksBuilding;
+-    public ImmutableList<Entity> passengers = ImmutableList.of();
++    public static final ImmutableList<Entity> EMPTY_PASSENGERS = ImmutableList.of();
++    public ImmutableList<Entity> passengers = EMPTY_PASSENGERS;
+     protected int boardingCooldown;
+     private @Nullable Entity vehicle;
+     private Level level;
+@@ -484,7 +485,7 @@
+ 
+     @Override
+     public final boolean moonrise$hasAnyPlayerPassengers() {
+-        if (this.passengers.isEmpty()) {
++        if (this.passengers == EMPTY_PASSENGERS) {
+             return false;
+         }
+         return this.getIndirectPassengersStream().anyMatch((entity) -> entity instanceof Player);
+@@ -3551,7 +3552,7 @@
+         if (passenger.getVehicle() != this) {
+             throw new IllegalStateException("Use x.startRiding(y), not y.addPassenger(x)");
+         } else {
+-            if (this.passengers.isEmpty()) {
++            if (this.passengers == EMPTY_PASSENGERS) {
+                 this.passengers = ImmutableList.of(passenger);
+             } else {
+                 List<Entity> list = Lists.newArrayList(this.passengers);
+@@ -3619,7 +3620,7 @@
+             // Purpur end - Ridables
+ 
+             if (this.passengers.size() == 1 && this.passengers.get(0) == passenger) {
+-                this.passengers = ImmutableList.of();
++                this.passengers = EMPTY_PASSENGERS;
+             } else {
+                 this.passengers = this.passengers.stream().filter(entity -> entity != passenger).collect(ImmutableList.toImmutableList());
+             }
+@@ -3630,7 +3631,7 @@
+     }
+ 
+     protected boolean canAddPassenger(Entity passenger) {
+-        return this.passengers.isEmpty();
++        return this.passengers == EMPTY_PASSENGERS;
+     }
+ 
+     protected boolean couldAcceptPassenger() {
+@@ -3776,7 +3777,7 @@
+     }
+ 
+     public boolean isVehicle() {
+-        return !this.passengers.isEmpty();
++        return this.passengers != EMPTY_PASSENGERS;
+     }
+ 
+     public boolean dismountsUnderwater() {
+@@ -4786,11 +4787,11 @@
+     }
+ 
+     public @Nullable Entity getFirstPassenger() {
+-        return this.passengers.isEmpty() ? null : this.passengers.get(0);
++        return this.passengers == EMPTY_PASSENGERS ? null : this.passengers.get(0);
+     }
+ 
+     public boolean hasPassenger(Entity entity) {
+-        return this.passengers.contains(entity);
++        return this.passengers != EMPTY_PASSENGERS && this.passengers.contains(entity);
+     }
+ 
+     public boolean hasPassenger(Predicate<Entity> predicate) {
+@@ -4804,19 +4805,19 @@
+     }
+ 
+     private Stream<Entity> getIndirectPassengersStream() {
+-        if (this.passengers.isEmpty()) { return Stream.of(); } // Paper - Optimize indirect passenger iteration
++        if (this.passengers == EMPTY_PASSENGERS) { return Stream.of(); } // Paper - Optimize indirect passenger iteration
+         return this.passengers.stream().flatMap(Entity::getSelfAndPassengers);
+     }
+ 
+     @Override
+     public Stream<Entity> getSelfAndPassengers() {
+-        if (this.passengers.isEmpty()) { return Stream.of(this); } // Paper - Optimize indirect passenger iteration
++        if (this.passengers == EMPTY_PASSENGERS) { return Stream.of(this); } // Paper - Optimize indirect passenger iteration
+         return Stream.concat(Stream.of(this), this.getIndirectPassengersStream());
+     }
+ 
+     @Override
+     public Stream<Entity> getPassengersAndSelf() {
+-        if (this.passengers.isEmpty()) { return Stream.of(this); } // Paper - Optimize indirect passenger iteration
++        if (this.passengers == EMPTY_PASSENGERS) { return Stream.of(this); } // Paper - Optimize indirect passenger iteration
+         return Stream.concat(this.passengers.stream().flatMap(Entity::getPassengersAndSelf), Stream.of(this));
+     }
+ 
+@@ -4824,7 +4825,7 @@
+         // Paper start - optimise entity tracker
+         final List<Entity> ret = new ArrayList<>();
+ 
+-        if (this.passengers.isEmpty()) {
++        if (this.passengers == EMPTY_PASSENGERS) {
+             return ret;
+         }
+ 
+@@ -4839,7 +4840,7 @@
+     }
+ 
+     public boolean hasExactlyOnePlayerPassenger() {
+-        if (this.passengers.isEmpty()) { return false; } // Paper - Optimize indirect passenger iteration
++        if (this.passengers == EMPTY_PASSENGERS) { return false; } // Paper - Optimize indirect passenger iteration
+         return this.countPlayerPassengers() == 1;
+     }
+ 
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index a8a722694b365f5586d598e0aa5f70aed79f72b7..3560d5e4ff18a58a2f48f72b02f1cc73b9119610 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1160,7 +1160,7 @@
+     }
+ 
+     public boolean hasEffect(Holder<MobEffect> effect) {
+-        return this.activeEffects.containsKey(effect);
++        return !this.activeEffects.isEmpty() && this.activeEffects.containsKey(effect);
+     }
+ 
+     public @Nullable MobEffectInstance getEffect(Holder<MobEffect> effect) {
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index daed56598989617144f91e578d51426852879cbc..d3ec750e8d0e22b79014777f6361561f6e5db2ae 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -1729,7 +1729,7 @@
+         if (!player.getItemInHand(hand).isEmpty()) {
+             return InteractionResult.PASS;
+         }
+-        if (!passengers.isEmpty() || player.isPassenger()) {
++        if (passengers != Entity.EMPTY_PASSENGERS || player.isPassenger()) {
+             return InteractionResult.PASS;
+         }
+         if (this instanceof TamableAnimal tamable) {
+diff --git a/net/minecraft/world/entity/monster/piglin/Piglin.java b/net/minecraft/world/entity/monster/piglin/Piglin.java
+index 819ba0a6ab3513b71a7ce5cdef53d6a398b3ee4a..fb275102926712cf6bc936df03115c57acefe4bf 100644
+--- a/net/minecraft/world/entity/monster/piglin/Piglin.java
++++ b/net/minecraft/world/entity/monster/piglin/Piglin.java
+@@ -507,7 +507,7 @@
+ 
+     private Entity getTopPassenger(Entity vehicle, int maxPosition) {
+         List<Entity> passengers = vehicle.getPassengers();
+-        return maxPosition != 1 && !passengers.isEmpty() ? this.getTopPassenger(passengers.getFirst(), maxPosition - 1) : vehicle;
++        return maxPosition != 1 && passengers != Entity.EMPTY_PASSENGERS ? this.getTopPassenger(passengers.getFirst(), maxPosition - 1) : vehicle;
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+index e4f97cfd88f94ea3ba51e7165cb834ec90f773b4..66f9266b445dfabc514f35e86531216f45ae5fd0 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+@@ -434,7 +434,7 @@
+         this.setDeltaMovement(Mth.clamp(deltaMovement.x, -maxSpeed, maxSpeed), deltaMovement.y, Mth.clamp(deltaMovement.z, -maxSpeed, maxSpeed));
+ 
+         // Purpur start - Minecart settings and WASD controls
+-        if (level().purpurConfig.minecartControllable && !isInWater() && !isInLava() && !passengers.isEmpty()) {
++        if (level().purpurConfig.minecartControllable && !isInWater() && !isInLava() && passengers != Entity.EMPTY_PASSENGERS) {
+             Entity passenger = passengers.get(0);
+             if (passenger instanceof net.minecraft.server.level.ServerPlayer player) {
+                 net.minecraft.world.entity.player.Input lastClientInput = player.getLastClientInput();
