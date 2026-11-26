@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 08:15:00 +0800
+Subject: [PATCH] Leaf 0042: reuse empty NBT arrays
+
+Adapted from Leaf 0042 "Reduce array allocations" by Martijn Muijsers
+<martijnmuijsers@live.nl>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0042-Reduce-array-allocations.patch
+Leaf license: GPL-3.0-only.
+
+Each tag owns a type-specific, zero-length shared array for clear(). The
+existing accessors expose the backing array, but a zero-length primitive array
+cannot be mutated through normal element writes. copy() keeps its original
+independent-array behavior.
+
+diff --git a/net/minecraft/nbt/ByteArrayTag.java b/net/minecraft/nbt/ByteArrayTag.java
+--- a/net/minecraft/nbt/ByteArrayTag.java
++++ b/net/minecraft/nbt/ByteArrayTag.java
+@@ -39,6 +39,7 @@ public final class ByteArrayTag implements CollectionTag {
+             return "TAG_Byte_Array";
+         }
+     };
++    private static final byte[] EMPTY = new byte[0];
+     private byte[] data;
+ 
+     public ByteArrayTag(byte[] data) {
+@@ -144,7 +145,7 @@ public final class ByteArrayTag implements CollectionTag {
+ 
+     @Override
+     public void clear() {
+-        this.data = new byte[0];
++        this.data = EMPTY;
+     }
+ 
+     @Override
+diff --git a/net/minecraft/nbt/IntArrayTag.java b/net/minecraft/nbt/IntArrayTag.java
+--- a/net/minecraft/nbt/IntArrayTag.java
++++ b/net/minecraft/nbt/IntArrayTag.java
+@@ -41,6 +41,7 @@ public final class IntArrayTag implements CollectionTag {
+             return "TAG_Int_Array";
+         }
+     };
++    private static final int[] EMPTY = new int[0];
+     private int[] data;
+ 
+     public IntArrayTag(int[] data) {
+@@ -151,7 +152,7 @@ public final class IntArrayTag implements CollectionTag {
+ 
+     @Override
+     public void clear() {
+-        this.data = new int[0];
++        this.data = EMPTY;
+     }
+ 
+     @Override
+diff --git a/net/minecraft/nbt/LongArrayTag.java b/net/minecraft/nbt/LongArrayTag.java
+--- a/net/minecraft/nbt/LongArrayTag.java
++++ b/net/minecraft/nbt/LongArrayTag.java
+@@ -40,6 +40,7 @@ public final class LongArrayTag implements CollectionTag {
+             return "TAG_Long_Array";
+         }
+     };
++    private static final long[] EMPTY = new long[0];
+     private long[] data;
+ 
+     public LongArrayTag(long[] data) {
+@@ -150,7 +151,7 @@ public final class LongArrayTag implements CollectionTag {
+ 
+     @Override
+     public void clear() {
+-        this.data = new long[0];
++        this.data = EMPTY;
+     }
+ 
+     @Override
