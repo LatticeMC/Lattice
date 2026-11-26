@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: bound Starlight working byte pool
+
+Based on Leaf patch 0204-Optimise-chunkUnloads.patch by Taiyou06 <kaandindar21@gmail.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0204-Optimise-chunkUnloads.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -31,7 +31,9 @@ public final class SWMRNibbleArray {
+     // Lattice end - Cache Starlight save state (Leaf 0204)
+     public static final int ARRAY_SIZE = 16 * 16 * 16 / (8/4); // blocks / bytes per block
+     // this allows us to maintain only 1 byte array when we're not updating
+-    private static final ThreadLocal<ArrayDeque<byte[]>> WORKING_BYTES_POOL = ThreadLocal.withInitial(ArrayDeque::new);
++    private static final int MAX_WORKING_BYTES_POOL_SIZE = 8; // Leaf 0204
++    private static final ThreadLocal<ArrayDeque<byte[]>> WORKING_BYTES_POOL =
++        ThreadLocal.withInitial(() -> new ArrayDeque<>(MAX_WORKING_BYTES_POOL_SIZE));
+ 
+     private static byte[] allocateBytes() {
+         final byte[] inPool = WORKING_BYTES_POOL.get().pollFirst();
+@@ -42,7 +44,10 @@ public final class SWMRNibbleArray {
+     }
+ 
+     private static void freeBytes(final byte[] bytes) {
+-        WORKING_BYTES_POOL.get().addFirst(bytes);
++        final ArrayDeque<byte[]> pool = WORKING_BYTES_POOL.get();
++        if (pool.size() < MAX_WORKING_BYTES_POOL_SIZE) {
++            pool.addFirst(bytes);
++        }
+     }
+ 
+     public static SWMRNibbleArray fromVanilla(final DataLayer nibble) {

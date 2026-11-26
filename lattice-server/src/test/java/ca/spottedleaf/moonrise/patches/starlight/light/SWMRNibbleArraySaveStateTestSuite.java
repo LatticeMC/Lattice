@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
+import java.util.ArrayDeque;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
 
@@ -99,8 +101,35 @@ class SWMRNibbleArraySaveStateTestSuite {
         assertSaveStateMatchesVisibleOracle(array);
     }
 
+    @Test
+    void workingBytesPoolRetainsAtMostEightArraysPerThread() throws ReflectiveOperationException {
+        ArrayDeque<byte[]> pool = workingBytesPool();
+        pool.clear();
+        try {
+            SWMRNibbleArray[] arrays = new SWMRNibbleArray[9];
+            for (int index = 0; index < arrays.length; ++index) {
+                arrays[index] = new SWMRNibbleArray();
+                arrays[index].set(index, index);
+            }
+            for (SWMRNibbleArray array : arrays) {
+                array.setUninitialised();
+            }
+
+            assertEquals(8, pool.size());
+        } finally {
+            pool.clear();
+        }
+    }
+
     private static void publish(SWMRNibbleArray array) {
         array.updateVisible();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ArrayDeque<byte[]> workingBytesPool() throws ReflectiveOperationException {
+        Field field = SWMRNibbleArray.class.getDeclaredField("WORKING_BYTES_POOL");
+        field.setAccessible(true);
+        return ((ThreadLocal<ArrayDeque<byte[]>>)field.get(null)).get();
     }
 
     private static void assertSaveStateMatchesVisibleOracle(SWMRNibbleArray array) {
