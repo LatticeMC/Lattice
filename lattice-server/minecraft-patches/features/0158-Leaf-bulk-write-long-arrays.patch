@@ -1,0 +1,82 @@
+From 9d0ca0fd5e72c33e54595884550fcb1699b3cf73 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 08:32:00 +0800
+Subject: [PATCH] Leaf 0185: bulk write long arrays
+
+Leaf source: Taiyou06 <kaandindar21@gmail.com>
+
+Leaf patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0185-Bulk-writes-to-writeLongArray-during-chunk-loading.patch
+
+Leaf license: MIT. Lattice adaptation preserves byte order, writer-index
+progress, and the incremental failure path when the buffer cannot grow.
+
+diff --git a/net/minecraft/network/FriendlyByteBuf.java b/net/minecraft/network/FriendlyByteBuf.java
+index f4bc9d0..ee26039 100644
+--- a/net/minecraft/network/FriendlyByteBuf.java
++++ b/net/minecraft/network/FriendlyByteBuf.java
+@@ -343,7 +343,7 @@ public class FriendlyByteBuf extends ByteBuf {
+     }
+ 
+     public FriendlyByteBuf writeLongArray(long[] array) {
+-        writeLongArray(this, array);
++        this.writeLongArrayBulk(array);
+         return this;
+     }
+ 
+@@ -353,7 +353,7 @@ public class FriendlyByteBuf extends ByteBuf {
+     }
+ 
+     public FriendlyByteBuf writeFixedSizeLongArray(long[] array) {
+-        writeFixedSizeLongArray(this, array);
++        this.writeFixedSizeLongArrayBulk(array);
+         return this;
+     }
+ 
+@@ -363,6 +363,47 @@ public class FriendlyByteBuf extends ByteBuf {
+         }
+     }
+ 
++    // Lattice start - Leaf: bulk writes to long arrays during chunk loading
++    // Original author: Taiyou06 <kaandindar21@gmail.com>
++    // Original license: MIT
++    // Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0185-Bulk-writes-to-writeLongArray-during-chunk-loading.patch
++    private void writeLongArrayBulk(long[] longs) {
++        VarInt.write(this.source, longs.length);
++        this.writeFixedSizeLongArrayBulk(longs);
++    }
++
++    private void writeFixedSizeLongArrayBulk(long[] longs) {
++        if (longs.length == 0) {
++            return;
++        }
++
++        int neededBytes = longs.length * Long.BYTES;
++        if (this.source.maxWritableBytes() < neededBytes) {
++            for (long value : longs) {
++                this.writeLong(value);
++            }
++            return;
++        }
++
++        this.source.ensureWritable(neededBytes);
++        int writerIndex = this.source.writerIndex();
++        if (this.source.hasArray()) {
++            byte[] destination = this.source.array();
++            int offset = this.source.arrayOffset() + writerIndex;
++            ByteBuffer.wrap(destination, offset, neededBytes).order(this.source.order()).asLongBuffer().put(longs);
++            this.source.writerIndex(writerIndex + neededBytes);
++        } else if (this.source.nioBufferCount() > 0) {
++            this.source.nioBuffer(writerIndex, neededBytes).order(this.source.order()).asLongBuffer().put(longs);
++            this.source.writerIndex(writerIndex + neededBytes);
++        } else {
++            ByteBuffer temporary = ByteBuffer.allocate(neededBytes).order(this.source.order());
++            temporary.asLongBuffer().put(longs);
++            temporary.rewind();
++            this.source.writeBytes(temporary);
++        }
++    }
++    // Lattice end - Leaf: bulk writes to long arrays during chunk loading
++
+     public long[] readLongArray() {
+         return readLongArray(this);
+     }
