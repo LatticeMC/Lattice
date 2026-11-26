@@ -69,7 +69,7 @@ class LeafVillagerOptimizationParityTestSuite {
     }
 
     @Test
-    void findClosestReturnsImmediatelyForNoNearbyEntities() throws ReflectiveOperationException {
+    void findClosestReturnsEmptyWithoutEvaluatingPredicateForNoNearbyEntities() throws ReflectiveOperationException {
         AtomicInteger predicateChecks = new AtomicInteger();
         NearestVisibleLivingEntities entities = visibleEntities(List.of(), target -> {
             throw new AssertionError("empty nearby entity list must not evaluate visibility");
@@ -102,6 +102,7 @@ class LeafVillagerOptimizationParityTestSuite {
         doReturn(Optional.of(nearby)).when(brain).getMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
 
         assertFalse(SetLookAndInteract.create(EntityType.VILLAGER, 4).tryStart(mock(ServerLevel.class), owner, 0L));
+        verify(wrongType).getType();
         verify(wrongType, never()).distanceToSqr(owner);
     }
 

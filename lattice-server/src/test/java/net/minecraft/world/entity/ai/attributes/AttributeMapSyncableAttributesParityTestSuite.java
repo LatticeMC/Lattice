@@ -72,4 +72,31 @@ class AttributeMapSyncableAttributesParityTestSuite {
         assertEquals(expected, new ArrayList<>(second));
         assertNotSame(first, second);
     }
+
+    @Test
+    void includesClientSyncableAttributesWhenEntityIsNull() throws ReflectiveOperationException {
+        List<Holder<Attribute>> attributes = List.of(
+            Attributes.MAX_HEALTH,
+            Attributes.MOVEMENT_SPEED,
+            Attributes.FOLLOW_RANGE,
+            Attributes.ATTACK_DAMAGE
+        );
+        AttributeSupplier.Builder builder = AttributeSupplier.builder();
+        attributes.forEach(builder::add);
+        AttributeMap map = new AttributeMap(builder.build(), null);
+
+        Field attributesField = AttributeMap.class.getDeclaredField("attributes");
+        attributesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<Holder<Attribute>, AttributeInstance> storedAttributes =
+            (Map<Holder<Attribute>, AttributeInstance>)attributesField.get(map);
+        List<AttributeInstance> expected = new ArrayList<>();
+        for (AttributeInstance instance : storedAttributes.values()) {
+            if (instance.getAttribute().value().isClientSyncable()) {
+                expected.add(instance);
+            }
+        }
+
+        assertEquals(expected, new ArrayList<>(map.getSyncableAttributes()));
+    }
 }
