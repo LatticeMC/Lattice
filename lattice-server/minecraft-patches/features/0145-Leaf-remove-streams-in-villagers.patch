@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Taiyou06 <kaandindar21@gmail.com>
+Date: Sat, 8 Feb 2025 22:11:16 +0100
+Subject: [PATCH] perf: remove streams from villager calculations
+
+Based on Leaf patch 0136-Remove-stream-in-villagers.patch by Taiyou06.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0136-Remove-stream-in-villagers.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+diff --git a/net/minecraft/world/entity/ai/behavior/TradeWithVillager.java b/net/minecraft/world/entity/ai/behavior/TradeWithVillager.java
+index ec3541d4f2d39a3fd482063efabeab6478311214..161acb1f9f6d8c86e3c204e05662611ac2618544 100644
+--- a/net/minecraft/world/entity/ai/behavior/TradeWithVillager.java
++++ b/net/minecraft/world/entity/ai/behavior/TradeWithVillager.java
+@@ -79,5 +79,13 @@ public class TradeWithVillager extends Behavior<Villager> {
+         ImmutableSet<Item> set = other.getVillagerData().profession().value().requestedItems();
+         ImmutableSet<Item> set1 = villager.getVillagerData().profession().value().requestedItems();
+-        return set.stream().filter(item -> !set1.contains(item)).collect(Collectors.toSet());
++        // Lattice start - Leaf: remove streams from villager calculations
++        Set<Item> result = new java.util.HashSet<>();
++        for (Item item : set) {
++            if (!set1.contains(item)) {
++                result.add(item);
++            }
++        }
++        return result;
++        // Lattice end - Leaf: remove streams from villager calculations
+     }
+ 
+     private static void throwHalfStack(Villager villager, Set<Item> stack, LivingEntity entity) {
+diff --git a/net/minecraft/world/entity/npc/villager/Villager.java b/net/minecraft/world/entity/npc/villager/Villager.java
+index 25764f64a4b11c2231b8fb47046dadb4686ad0d7..49e9aca289dfe439e8c4925fdc3ca21b22deae8d 100644
+--- a/net/minecraft/world/entity/npc/villager/Villager.java
++++ b/net/minecraft/world/entity/npc/villager/Villager.java
+@@ -983,5 +983,11 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+     private int countFoodPointsInInventory() {
+         SimpleContainer inventory = this.getInventory();
+-        return FOOD_POINTS.entrySet().stream().mapToInt(entry -> inventory.countItem(entry.getKey()) * entry.getValue()).sum();
++        // Lattice start - Leaf: remove streams from villager calculations
++        int sum = 0;
++        for (Map.Entry<Item, Integer> entry : FOOD_POINTS.entrySet()) {
++            sum += inventory.countItem(entry.getKey()) * entry.getValue();
++        }
++        return sum;
++        // Lattice end - Leaf: remove streams from villager calculations
+     }
+ 
+     public boolean hasFarmSeeds() {
