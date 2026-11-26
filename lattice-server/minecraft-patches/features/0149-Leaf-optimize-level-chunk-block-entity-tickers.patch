@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: optimize level chunk block entity tickers
+
+Based on Leaf patch 0211-Optimize-BlockEntities-tickersInLevel.patch by Taiyou06 <kaandindar21@gmail.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0211-Optimize-BlockEntities-tickersInLevel.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index aaf4f90aee780ed9febbea1a91cf6dde97ff32fd..4c236f6f5e6f8a0f43ce00d2e40e888e924d37c9 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -1,10 +1,10 @@
+ package net.minecraft.world.level.chunk;
+ 
+ import com.google.common.collect.ImmutableList;
+-import com.google.common.collect.Maps;
+ import com.mojang.logging.LogUtils;
+ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.shorts.ShortList;
+ import java.util.ArrayList;
+ import java.util.Collections;
+@@ -85,7 +85,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             return "<null>";
+         }
+     };
+-    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = Maps.newHashMap();
++    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = new Object2ObjectOpenHashMap<>(); // Lattice - Optimize BlockEntities tickersInLevel (Leaf 0211)
+     public boolean loaded;
+     public final ServerLevel level; // CraftBukkit - type
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+-- 
+2.47.1.windows.1
