@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: optimize block entity type validation
+
+Based on Leaf patch 0205-Optimize-BlockEntityType-isValid.patch by hayanesuru <mc@jvavav.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0205-Optimize-BlockEntityType-isValid.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+diff --git a/net/minecraft/world/level/block/entity/BlockEntityType.java b/net/minecraft/world/level/block/entity/BlockEntityType.java
+index 4c91a0cd674e23ae31e21ba7014fdbb15514cc45..d8e12059194985e5356153fc42ff21ed5b9bcf33 100644
+--- a/net/minecraft/world/level/block/entity/BlockEntityType.java
++++ b/net/minecraft/world/level/block/entity/BlockEntityType.java
+@@ -293,16 +293,24 @@ public class BlockEntityType<T extends BlockEntity> {
+     }
+ 
+     private BlockEntityType(BlockEntityType.BlockEntitySupplier<? extends T> factory, Set<Block> validBlocks) {
+         this.factory = factory;
+         this.validBlocks = validBlocks;
++        // Lattice start - Optimize BlockEntityType#isValid (Leaf 0205)
++        for (Block validBlock : validBlocks) {
++            if (validBlock.blockEntityType != null) {
++                throw new IllegalStateException("Duplicate block entity type");
++            }
++            validBlock.blockEntityType = this;
++        }
++        // Lattice end - Optimize BlockEntityType#isValid (Leaf 0205)
+     }
+ 
+     public T create(BlockPos pos, BlockState state) {
+         return (T)this.factory.create(pos, state);
+     }
+ 
+     public boolean isValid(BlockState state) {
+-        return this.validBlocks.contains(state.getBlock());
++        return state.getBlock().blockEntityType == this; // Lattice - Optimize BlockEntityType#isValid (Leaf 0205)
+     }
+ 
+     @Deprecated
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 886b22fea779bfb432520956f596eefbebc8956c..24f9a6a3c48a72264c5edb4918cb7fabdb6a00d7 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -100,6 +100,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+     protected final BlockBehaviour.Properties properties;
+     protected final Optional<ResourceKey<LootTable>> drops;
+     protected final String descriptionId;
++    public @Nullable BlockEntityType<?> blockEntityType; // Lattice - Optimize BlockEntityType#isValid (Leaf 0205)
+ 
+     public BlockBehaviour(BlockBehaviour.Properties properties) {
+         this.hasCollision = properties.hasCollision;
+-- 
+2.47.1.windows.1
