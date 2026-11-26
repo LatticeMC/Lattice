@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 26 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: cache Starlight nibble save state
+
+Based on Leaf patch 0204-Optimise-chunkUnloads.patch by Taiyou06 <kaandindar21@gmail.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0204-Optimise-chunkUnloads.patch
+Licensed under MIT, per Leaf LICENSE.md (patches default to MIT unless otherwise noted).
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -25,6 +25,10 @@ public final class SWMRNibbleArray {
+     private static final int INIT_STATE_INIT   = 2; // initialised
+     private static final int INIT_STATE_HIDDEN = 3; // initialised, but conversion to Vanilla data should be treated as if NULL
+ 
++    // Lattice start - Cache Starlight save state (Leaf 0204)
++    private boolean cachedIsAllZeroValid;
++    private boolean cachedIsAllZero;
++    // Lattice end - Cache Starlight save state (Leaf 0204)
+     public static final int ARRAY_SIZE = 16 * 16 * 16 / (8/4); // blocks / bytes per block
+     // this allows us to maintain only 1 byte array when we're not updating
+     private static final ThreadLocal<ArrayDeque<byte[]>> WORKING_BYTES_POOL = ThreadLocal.withInitial(ArrayDeque::new);
+@@ -134,14 +138,21 @@ public final class SWMRNibbleArray {
+     public SaveState getSaveState() {
+         synchronized (this) {
+             final int state = this.stateVisible;
+-            final byte[] data = this.storageVisible;
+             if (state == INIT_STATE_NULL) {
+                 return null;
+             }
+             if (state == INIT_STATE_UNINIT) {
+                 return new SaveState(null, state);
+             }
+-            final boolean zero = isAllZero(data);
++            final byte[] data = this.storageVisible;
++            final boolean zero;
++            if (this.cachedIsAllZeroValid) {
++                zero = this.cachedIsAllZero;
++            } else {
++                zero = isAllZero(data);
++                this.cachedIsAllZero = zero;
++                this.cachedIsAllZeroValid = true;
++            }
+             if (zero) {
+                 return state == INIT_STATE_INIT ? new SaveState(null, INIT_STATE_UNINIT) : null;
+             } else {
+@@ -350,6 +362,7 @@ public final class SWMRNibbleArray {
+             }
+             this.updatingDirty = false;
+             this.stateVisible = this.stateUpdating;
++            this.cachedIsAllZeroValid = false;
+         }
+ 
+         return true;
+@@ -425,7 +438,12 @@ public final class SWMRNibbleArray {
+         final int shift = (index & 1) << 2;
+         final int i = index >>> 1;
+ 
+-        this.storageUpdating[i] = (byte)((this.storageUpdating[i] & (0xF0 >>> shift)) | (value << shift));
++        final byte oldValue = this.storageUpdating[i];
++        final byte newValue = (byte)((oldValue & (0xF0 >>> shift)) | (value << shift));
++        if (oldValue != newValue) {
++            this.storageUpdating[i] = newValue;
++            this.cachedIsAllZeroValid = false;
++        }
+     }
+ 
+     public static final class SaveState {
