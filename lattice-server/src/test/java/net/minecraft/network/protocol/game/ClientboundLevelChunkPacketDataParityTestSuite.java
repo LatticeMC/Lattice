@@ -2,6 +2,7 @@ package net.minecraft.network.protocol.game;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -15,9 +16,11 @@ import java.util.List;
 import java.util.Map;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -63,18 +66,35 @@ class ClientboundLevelChunkPacketDataParityTestSuite {
     }
 
     @Test
-    void fastutilValuesIterationMatchesEntryIterationOrder() {
+    void blockEntityDataPreservesChunkMapValuesIterationOrder() {
         Object2ObjectOpenHashMap<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap<>();
-        List<BlockEntity> entryOrder = new ArrayList<>();
+        List<Long> expectedPositions = new ArrayList<>();
+        Level level = mock(Level.class);
+        RegistryAccess registryAccess = mock(RegistryAccess.class);
+        when(level.registryAccess()).thenReturn(registryAccess);
         for (int i = 0; i < 128; i++) {
             BlockEntity blockEntity = mock(BlockEntity.class);
-            blockEntities.put(new BlockPos(i * 31, i - 64, i * -17), blockEntity);
+            BlockPos position = new BlockPos(i * 31, i - 64, i * -17);
+            when(blockEntity.getLevel()).thenReturn(level);
+            when(blockEntity.getBlockPos()).thenReturn(position);
+            when(blockEntity.getUpdateTag(any())).thenReturn(new net.minecraft.nbt.CompoundTag());
+            blockEntities.put(position, blockEntity);
         }
-        for (Map.Entry<BlockPos, BlockEntity> entry : blockEntities.entrySet()) {
-            entryOrder.add(entry.getValue());
+        for (BlockEntity blockEntity : blockEntities.values()) {
+            BlockPos position = blockEntity.getBlockPos();
+            expectedPositions.add(new BlockPos(position.getX() & 15, position.getY(), position.getZ() & 15).asLong());
         }
 
-        assertEquals(entryOrder, new ArrayList<>(blockEntities.values()));
+        LevelChunk levelChunk = mock(LevelChunk.class);
+        when(levelChunk.getHeightmaps()).thenReturn(List.of());
+        when(levelChunk.getSections()).thenReturn(new LevelChunkSection[0]);
+        when(levelChunk.getBlockEntities()).thenReturn(blockEntities);
+
+        ClientboundLevelChunkPacketData packet = new ClientboundLevelChunkPacketData(levelChunk);
+        List<Long> actualPositions = new ArrayList<>();
+        packet.getBlockEntitiesTagsConsumer(0, 0).accept((position, type, tag) -> actualPositions.add(position.asLong()));
+
+        assertEquals(expectedPositions, actualPositions);
     }
 
     private static byte[] encode(Map<Heightmap.Types, long[]> heightmaps) {

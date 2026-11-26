@@ -1,10 +1,13 @@
 package net.minecraft.world.entity.ai.memory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableSet;
@@ -25,8 +28,10 @@ import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.behavior.SetLookAndInteract;
 import net.minecraft.world.entity.ai.behavior.TradeWithVillager;
 import net.minecraft.world.entity.ai.sensing.VillagerBabiesSensor;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerData;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
@@ -61,6 +66,43 @@ class LeafVillagerOptimizationParityTestSuite {
             entities.findClosest(target -> target != rejected).orElseThrow()
         );
         assertEquals(1, visibilityChecks.get(), "rejected candidates must not perform an LOS check");
+    }
+
+    @Test
+    void findClosestReturnsImmediatelyForNoNearbyEntities() throws ReflectiveOperationException {
+        AtomicInteger predicateChecks = new AtomicInteger();
+        NearestVisibleLivingEntities entities = visibleEntities(List.of(), target -> {
+            throw new AssertionError("empty nearby entity list must not evaluate visibility");
+        });
+
+        assertFalse(entities.findClosest(target -> {
+            predicateChecks.incrementAndGet();
+            return true;
+        }).isPresent());
+        assertEquals(0, predicateChecks.get());
+    }
+
+    @Test
+    void setLookAndInteractRejectsWrongTypeBeforeDistanceCheck() {
+        LivingEntity owner = mock(LivingEntity.class);
+        LivingEntity wrongType = mock(LivingEntity.class);
+        doReturn(EntityType.PIG).when(wrongType).getType();
+        NearestVisibleLivingEntities nearby = new NearestVisibleLivingEntities(
+            mock(ServerLevel.class),
+            owner,
+            List.of(wrongType)
+        );
+        @SuppressWarnings("unchecked")
+        Brain<LivingEntity> brain = mock(Brain.class);
+        doReturn(brain).when(owner).getBrain();
+        when(brain.checkMemory(MemoryModuleType.LOOK_TARGET, MemoryStatus.REGISTERED)).thenReturn(true);
+        when(brain.checkMemory(MemoryModuleType.INTERACTION_TARGET, MemoryStatus.VALUE_ABSENT)).thenReturn(true);
+        when(brain.checkMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES, MemoryStatus.VALUE_PRESENT)).thenReturn(true);
+        doReturn(Optional.empty()).when(brain).getMemory(MemoryModuleType.LOOK_TARGET);
+        doReturn(Optional.of(nearby)).when(brain).getMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
+
+        assertFalse(SetLookAndInteract.create(EntityType.VILLAGER, 4).tryStart(mock(ServerLevel.class), owner, 0L));
+        verify(wrongType, never()).distanceToSqr(owner);
     }
 
     @Test

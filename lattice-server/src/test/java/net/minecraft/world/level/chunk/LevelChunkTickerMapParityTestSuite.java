@@ -1,12 +1,11 @@
 package net.minecraft.world.level.chunk;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.HashMap;
 import java.util.Map;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
@@ -24,12 +23,11 @@ class LevelChunkTickerMapParityTestSuite {
     }
 
     @Test
-    void tickerMapUsesFastutilAndUnbindsRemovedTickers() throws Exception {
+    void unbindsRemovedTickersAndClearsAllTickers() throws Exception {
         LevelChunk chunk = allocate(LevelChunk.class);
-        Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickers = new Object2ObjectOpenHashMap<>();
+        Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickers = new HashMap<>();
         putField(chunk, LevelChunk.class, "tickersInLevel", tickers);
-        putField(chunk, ChunkAccess.class, "blockEntities", new Object2ObjectOpenHashMap<>());
-        assertInstanceOf(Object2ObjectOpenHashMap.class, tickers);
+        putField(chunk, ChunkAccess.class, "blockEntities", new HashMap<>());
 
         CountingTicker first = new CountingTicker(new BlockPos(1, 2, 3));
         CountingTicker second = new CountingTicker(new BlockPos(4, 5, 6));
