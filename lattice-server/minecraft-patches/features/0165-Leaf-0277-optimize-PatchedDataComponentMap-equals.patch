@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 22:31:00 +0800
+Subject: [PATCH] Leaf 0277: optimize PatchedDataComponentMap equals
+
+Adapted from Leaf 0277 "Optimize PatchedDataComponentMap equals".
+Original author: HaHaWTH <102713261+HaHaWTH@users.noreply.github.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/4e87a3df5625710cd2b210421da09167e581e462/leaf-server/minecraft-patches/features/0277-Optimize-PatchedDataComponentMap-equals.patch
+License: MIT
+
+diff --git a/net/minecraft/core/component/PatchedDataComponentMap.java b/net/minecraft/core/component/PatchedDataComponentMap.java
+--- a/net/minecraft/core/component/PatchedDataComponentMap.java
++++ b/net/minecraft/core/component/PatchedDataComponentMap.java
+@@ -250,10 +250,18 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+ 
+     @Override
+     public boolean equals(Object other) {
+-        return this == other
+-            || other instanceof PatchedDataComponentMap patchedDataComponentMap
+-                && this.prototype.equals(patchedDataComponentMap.prototype)
+-                && this.patch.equals(patchedDataComponentMap.patch);
++        // Lattice start - Leaf: optimize PatchedDataComponentMap equals
++        if (this == other) {
++            return true;
++        }
++        if (!(other instanceof PatchedDataComponentMap patchedDataComponentMap)) {
++            return false;
++        }
++        if (this.patch.size() != patchedDataComponentMap.patch.size() || !this.prototype.equals(patchedDataComponentMap.prototype)) {
++            return false;
++        }
++        return this.patch == patchedDataComponentMap.patch || this.patch.equals(patchedDataComponentMap.patch);
++        // Lattice end - Leaf: optimize PatchedDataComponentMap equals
+     }
+ 
+     @Override

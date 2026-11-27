@@ -69,7 +69,7 @@ class LeafVillagerOptimizationParityTestSuite {
     }
 
     @Test
-    void findClosestReturnsEmptyWithoutEvaluatingPredicateForNoNearbyEntities() throws ReflectiveOperationException {
+    void findClosestWithNoNearbyEntitiesDoesNotEvaluatePredicate() throws ReflectiveOperationException {
         AtomicInteger predicateChecks = new AtomicInteger();
         NearestVisibleLivingEntities entities = visibleEntities(List.of(), target -> {
             throw new AssertionError("empty nearby entity list must not evaluate visibility");
@@ -95,11 +95,9 @@ class LeafVillagerOptimizationParityTestSuite {
         @SuppressWarnings("unchecked")
         Brain<LivingEntity> brain = mock(Brain.class);
         doReturn(brain).when(owner).getBrain();
-        when(brain.checkMemory(MemoryModuleType.LOOK_TARGET, MemoryStatus.REGISTERED)).thenReturn(true);
-        when(brain.checkMemory(MemoryModuleType.INTERACTION_TARGET, MemoryStatus.VALUE_ABSENT)).thenReturn(true);
-        when(brain.checkMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES, MemoryStatus.VALUE_PRESENT)).thenReturn(true);
-        doReturn(Optional.empty()).when(brain).getMemory(MemoryModuleType.LOOK_TARGET);
-        doReturn(Optional.of(nearby)).when(brain).getMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
+        doReturn(Optional.empty()).when(brain).getMemoryInternal(MemoryModuleType.LOOK_TARGET);
+        doReturn(Optional.empty()).when(brain).getMemoryInternal(MemoryModuleType.INTERACTION_TARGET);
+        doReturn(Optional.of(nearby)).when(brain).getMemoryInternal(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
 
         assertFalse(SetLookAndInteract.create(EntityType.VILLAGER, 4).tryStart(mock(ServerLevel.class), owner, 0L));
         verify(wrongType).getType();
