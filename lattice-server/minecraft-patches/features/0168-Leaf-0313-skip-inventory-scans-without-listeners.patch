@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:20:00 +0800
+Subject: [PATCH] Leaf 0313: skip inventory scans without listeners
+
+Adapted from Leaf 0313 "Short-circuit InventoryChangeTrigger without listeners".
+Original author: MrlingXD <90316914+wling-art@users.noreply.github.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0313-Short-circuit-InventoryChangeTrigger-without-listene.patch
+
+---
+diff --git a/net/minecraft/advancements/criterion/InventoryChangeTrigger.java b/net/minecraft/advancements/criterion/InventoryChangeTrigger.java
+index 680f5c3d250e8da2ec91cb75a1c7353b3324d460..61df6fb2bafc5a59344777b963669329dcf4759d 100644
+--- a/net/minecraft/advancements/criterion/InventoryChangeTrigger.java
++++ b/net/minecraft/advancements/criterion/InventoryChangeTrigger.java
+@@ -5,10 +5,13 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.List;
+ import java.util.Optional;
++import java.util.Set;
+ import java.util.stream.Stream;
+ import net.minecraft.advancements.CriteriaTriggers;
+ import net.minecraft.advancements.Criterion;
++import net.minecraft.advancements.CriterionTrigger;
+ import net.minecraft.core.HolderSet;
++import net.minecraft.server.PlayerAdvancements;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.world.entity.player.Inventory;
+ import net.minecraft.world.item.ItemStack;
+@@ -21,6 +24,13 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+     }
+ 
+     public void trigger(ServerPlayer player, Inventory inventory, ItemStack stack) {
++        // Lattice start - Leaf: skip slot scan when no listener is registered
++        PlayerAdvancements advancements = player.getAdvancements();
++        Set<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> listeners = this.getListeners(advancements);
++        if (listeners == null || listeners.isEmpty()) {
++            return;
++        }
++        // Lattice end - Leaf: skip slot scan when no listener is registered
+         int i = 0;
+         int i1 = 0;
+         int i2 = 0;
+@@ -37,11 +47,11 @@ public class InventoryChangeTrigger extends SimpleCriterionTrigger<InventoryChan
+             }
+         }
+ 
+-        this.trigger(player, inventory, stack, i, i1, i2);
++        this.trigger(player, advancements, inventory, stack, i, i1, i2, listeners);
+     }
+ 
+-    private void trigger(ServerPlayer player, Inventory inventory, ItemStack stack, int full, int empty, int occupied) {
+-        this.trigger(player, instance -> instance.matches(inventory, stack, full, empty, occupied));
++    private void trigger(ServerPlayer player, PlayerAdvancements advancements, Inventory inventory, ItemStack stack, int full, int empty, int occupied, Set<CriterionTrigger.Listener<InventoryChangeTrigger.TriggerInstance>> listeners) {
++        this.trigger(player, advancements, instance -> instance.matches(inventory, stack, full, empty, occupied), listeners);
+     }
+ 
+     public record TriggerInstance(
+diff --git a/net/minecraft/advancements/criterion/SimpleCriterionTrigger.java b/net/minecraft/advancements/criterion/SimpleCriterionTrigger.java
+index e631b5355487a24adc59ef2ff87bb66ad3f184b4..51ba4e351bf017a215e1061f36ef0131aadab93f 100644
+--- a/net/minecraft/advancements/criterion/SimpleCriterionTrigger.java
++++ b/net/minecraft/advancements/criterion/SimpleCriterionTrigger.java
+@@ -38,9 +38,17 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+         playerAdvancements.criterionData.remove(this); // Paper - fix PlayerAdvancements leak
+     }
+ 
++    @SuppressWarnings("unchecked")
++    protected final Set<CriterionTrigger.Listener<T>> getListeners(PlayerAdvancements advancements) {
++        return (Set) advancements.criterionData.get(this); // Paper - fix PlayerAdvancements leak
++    }
++
+     protected void trigger(ServerPlayer player, Predicate<T> testTrigger) {
+         PlayerAdvancements advancements = player.getAdvancements();
+-        Set<CriterionTrigger.Listener<T>> set = (Set) advancements.criterionData.get(this); // Paper - fix PlayerAdvancements leak
++        this.trigger(player, advancements, testTrigger, this.getListeners(advancements));
++    }
++
++    protected final void trigger(ServerPlayer player, PlayerAdvancements advancements, Predicate<T> testTrigger, Set<CriterionTrigger.Listener<T>> set) {
+         if (set != null && !set.isEmpty()) {
+             LootContext lootContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
+             List<CriterionTrigger.Listener<T>> list = null;
