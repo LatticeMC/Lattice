@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 09:30:00 +0800
+Subject: [PATCH] Leaf 0217: optimize SynchedEntityData packDirty
+
+Leaf patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0217-Optimize-SynchedEntityData-packDirty.patch
+
+Leaf license: MIT. DataItem.isDirty() is a side-effect-free boolean read, so
+counting dirty values before creating the result list preserves the subsequent
+clear-and-copy order.
+
+diff --git a/net/minecraft/network/syncher/SynchedEntityData.java b/net/minecraft/network/syncher/SynchedEntityData.java
+--- a/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -83,7 +83,13 @@ public class SynchedEntityData {
+         if (!this.isDirty) {
+             return null;
+         } else {
+             this.isDirty = false;
+-            List<SynchedEntityData.DataValue<?>> list = new ArrayList<>();
++            int dirtyCount = 0;
++            for (SynchedEntityData.DataItem<?> dataItem : this.itemsById) {
++                if (dataItem.isDirty()) {
++                    dirtyCount++;
++                }
++            }
++            List<SynchedEntityData.DataValue<?>> list = new ArrayList<>(dirtyCount);
+ 
+             for (SynchedEntityData.DataItem<?> dataItem : this.itemsById) {
+                 if (dataItem.isDirty()) {
