@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 22:18:00 +0800
+Subject: [PATCH] Leaf 0017: remove lambda from entity tick guard
+
+Adapted from Leaf 0017 "Remove lambda from ticking guard".
+Original author: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>.
+Original license: GPL-3.0-only.
+Source: https://github.com/Winds-Studio/Leaf/blob/ed22378f9ba81dc05dcbf90e1b036a6cd02ea896/leaf-server/minecraft-patches/features/0017-Remove-lambda-from-ticking-guard.patch
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 4f8fa9b451fa4e27a44ed4b5c26e89119a587d40..d4cb0a3ff1b183db07a8c720e3effd7d3f20b07a 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -888,7 +888,19 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                                     }
+ 
+                                     profilerFiller.push("tick");
+-                                    this.guardEntityTick(this::tickNonPassenger, entity);
++                                    // Lattice start - Leaf: remove lambda from ticking guard
++                                    try {
++                                        this.tickNonPassenger(entity);
++                                    } catch (Throwable throwable) {
++                                        // Paper start - Prevent block entity and entity crashes
++                                        final String msg = String.format("Entity threw exception at %s:%s,%s,%s", entity.level().getWorld().getName(), entity.getX(), entity.getY(), entity.getZ());
++                                        MinecraftServer.LOGGER.error(msg, throwable);
++                                        getCraftServer().getPluginManager().callEvent(new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerInternalException(msg, throwable))); // Paper - ServerExceptionEvent
++                                        entity.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DISCARD);
++                                        // Paper end - Prevent block entity and entity crashes
++                                    }
++                                    this.moonrise$midTickTasks(); // Paper - rewrite chunk system
++                                    // Lattice end - Leaf: remove lambda from ticking guard
+                                     profilerFiller.pop();
+                                 }
+                             }
