@@ -31,15 +31,15 @@ public final class NativeFleeTargetSampler {
 
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount)) {
             LatticeNative.ensureLoaded();
+            if (LatticeNative.isLoaded()) {
+                return nativeSampleFleeTarget(candidateXyz, candidateCount,
+                        selfX, selfY, selfZ,
+                        threatX, threatY, threatZ,
+                        obstacleAabbs, obstacleCount,
+                        minClearance);
+            }
+            LatticeNative.logFallbackOnce("flee_target_sampler", "native flee target sampler unavailable");
         }
-        if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount) && LatticeNative.isLoaded()) {
-            return nativeSampleFleeTarget(candidateXyz, candidateCount,
-                    selfX, selfY, selfZ,
-                    threatX, threatY, threatZ,
-                    obstacleAabbs, obstacleCount,
-                    minClearance);
-        }
-        LatticeNative.logFallbackOnce("flee_target_sampler", "native flee target sampler unavailable");
         return javaSampleFleeTarget(candidateXyz, candidateCount,
                 selfX, selfY, selfZ,
                 threatX, threatY, threatZ,

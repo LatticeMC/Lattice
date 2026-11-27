@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 16:00:00 +0800
+Subject: [PATCH] perf: skip tracking cleanup snapshots without stale players
+
+Keep the observer snapshot and removal callback order when cleanup is needed.
+Avoid allocating it when all observers remain in the current chunk player list.
+The native visibility prefilter gate and reserved batch settings are unchanged.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1320,13 +1320,24 @@
+             // Lattice end - native horizontal-distance prefilter for large player sets
+ 
+             if (lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) {
+-                // need to purge any players possible not in the chunk list
+-                for (final ServerPlayerConnection conn : new java.util.ArrayList<>(this.seenBy)) {
+-                    final ServerPlayer player = conn.getPlayer();
+-                    if (!players.contains(player)) {
+-                        this.removePlayer(player);
++                // Lattice start - avoid snapshots when every observer is still in the chunk list
++                boolean hasStalePlayers = false;
++                for (final ServerPlayerConnection conn : this.seenBy) {
++                    if (!players.contains(conn.getPlayer())) {
++                        hasStalePlayers = true;
++                        break;
+                     }
+                 }
++                if (hasStalePlayers) {
++                    // Keep the full snapshot: removal can call plugins that mutate seenBy.
++                    for (final ServerPlayerConnection conn : new java.util.ArrayList<>(this.seenBy)) {
++                        final ServerPlayer player = conn.getPlayer();
++                        if (!players.contains(player)) {
++                            this.removePlayer(player);
++                        }
++                    }
++                }
++                // Lattice end - avoid snapshots when every observer is still in the chunk list
+             }
+         }
+ 

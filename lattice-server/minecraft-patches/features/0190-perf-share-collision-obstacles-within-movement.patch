@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 00:00:00 +0800
+Subject: [PATCH] perf: share collision obstacles within movement
+
+Encode AABB obstacles lazily at the first eligible axis and share a successful
+encoding across the remaining axes of the same movement. Allocate the context
+only when multiple axes are eligible. Keep public single-axis
+entry points, per-axis native gates and fallback, voxel order, and box offsets.
+Failed encoding remains retryable by later axes as before.
+
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 66cde651f8a82ae128e8c9eeffb364df9a6de1d9..b59f85fb37bda71b9f3bae166d65b49e6d508c4f 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1690,7 +1690,38 @@
+         return new AABB(box.minX, box.minY, box.minZ + dz, box.maxX, box.maxY, box.minZ);
+     }
+ 
++    // Lattice start - share successful obstacle encoding within one movement only
++    private static final class MovementCollisionContext {
++        private double[] obstacles;
++
++        private double[] obstacles(final List<AABB> potentialCollisions) {
++            if (this.obstacles == null) {
++                // Leave failures uncached so the next axis retains its original retry/fallback behavior.
++                this.obstacles = NativeCollisionSweep.flattenAabbs(potentialCollisions);
++            }
++            return this.obstacles;
++        }
++    }
++
++    private static MovementCollisionContext createMovementCollisionContext(final Vec3 moveVector, final List<AABB> potentialCollisions) {
++        final int eligibleAxes = (Math.abs(moveVector.x) >= NativeCollisionSweep.COLLISION_EPSILON ? 1 : 0)
++            + (Math.abs(moveVector.y) >= NativeCollisionSweep.COLLISION_EPSILON ? 1 : 0)
++            + (Math.abs(moveVector.z) >= NativeCollisionSweep.COLLISION_EPSILON ? 1 : 0);
++        if (eligibleAxes >= 2
++            && potentialCollisions.size() >= 8
++            && NativeCollisionSweep.isAvailable()) {
++            return new MovementCollisionContext();
++        }
++        return null;
++    }
++    // Lattice end - share successful obstacle encoding within one movement only
++
+     public static double performAABBCollisionsX(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions) {
++        return performAABBCollisionsX(currentBoundingBox, value, potentialCollisions, null);
++    }
++
++    private static double performAABBCollisionsX(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions,
++                                                  final MovementCollisionContext context) {
+         if (NativeCollisionSweep.isAvailable()
+             && Math.abs(value) >= NativeCollisionSweep.COLLISION_EPSILON
+             && potentialCollisions.size() >= 8) {
+@@ -1699,7 +1730,8 @@
+                     currentBoundingBox.minX, currentBoundingBox.minY, currentBoundingBox.minZ,
+                     currentBoundingBox.maxX, currentBoundingBox.maxY, currentBoundingBox.maxZ
+                 };
+-                double[] obstacles = NativeCollisionSweep.flattenAabbs(potentialCollisions);
++                double[] obstacles = context == null ? NativeCollisionSweep.flattenAabbs(potentialCollisions)
++                    : context.obstacles(potentialCollisions);
+                 return NativeCollisionSweep.calcMaxOffset(0, moving, value, obstacles, potentialCollisions.size());
+             } catch (Exception exception) {
+                 LatticeNative.logFallbackOnce("collision_sweep_x", exception.getMessage());
+@@ -1715,6 +1747,11 @@
+     }
+ 
+     public static double performAABBCollisionsY(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions) {
++        return performAABBCollisionsY(currentBoundingBox, value, potentialCollisions, null);
++    }
++
++    private static double performAABBCollisionsY(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions,
++                                                  final MovementCollisionContext context) {
+         if (NativeCollisionSweep.isAvailable()
+             && Math.abs(value) >= NativeCollisionSweep.COLLISION_EPSILON
+             && potentialCollisions.size() >= 8) {
+@@ -1723,7 +1760,8 @@
+                     currentBoundingBox.minX, currentBoundingBox.minY, currentBoundingBox.minZ,
+                     currentBoundingBox.maxX, currentBoundingBox.maxY, currentBoundingBox.maxZ
+                 };
+-                double[] obstacles = NativeCollisionSweep.flattenAabbs(potentialCollisions);
++                double[] obstacles = context == null ? NativeCollisionSweep.flattenAabbs(potentialCollisions)
++                    : context.obstacles(potentialCollisions);
+                 return NativeCollisionSweep.calcMaxOffset(1, moving, value, obstacles, potentialCollisions.size());
+             } catch (Exception exception) {
+                 LatticeNative.logFallbackOnce("collision_sweep_y", exception.getMessage());
+@@ -1739,6 +1777,11 @@
+     }
+ 
+     public static double performAABBCollisionsZ(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions) {
++        return performAABBCollisionsZ(currentBoundingBox, value, potentialCollisions, null);
++    }
++
++    private static double performAABBCollisionsZ(final AABB currentBoundingBox, double value, final List<AABB> potentialCollisions,
++                                                  final MovementCollisionContext context) {
+         if (NativeCollisionSweep.isAvailable()
+             && Math.abs(value) >= NativeCollisionSweep.COLLISION_EPSILON
+             && potentialCollisions.size() >= 8) {
+@@ -1747,7 +1790,8 @@
+                     currentBoundingBox.minX, currentBoundingBox.minY, currentBoundingBox.minZ,
+                     currentBoundingBox.maxX, currentBoundingBox.maxY, currentBoundingBox.maxZ
+                 };
+-                double[] obstacles = NativeCollisionSweep.flattenAabbs(potentialCollisions);
++                double[] obstacles = context == null ? NativeCollisionSweep.flattenAabbs(potentialCollisions)
++                    : context.obstacles(potentialCollisions);
+                 return NativeCollisionSweep.calcMaxOffset(2, moving, value, obstacles, potentialCollisions.size());
+             } catch (Exception exception) {
+                 LatticeNative.logFallbackOnce("collision_sweep_z", exception.getMessage());
+@@ -1828,9 +1872,10 @@
+         double x = moveVector.x;
+         double y = moveVector.y;
+         double z = moveVector.z;
++        final MovementCollisionContext context = createMovementCollisionContext(moveVector, potentialCollisions);
+ 
+         if (y != 0.0) {
+-            y = performAABBCollisionsY(axisalignedbb, y, potentialCollisions);
++            y = performAABBCollisionsY(axisalignedbb, y, potentialCollisions, context);
+             if (y != 0.0) {
+                 axisalignedbb = offsetY(axisalignedbb, y);
+             }
+@@ -1839,21 +1884,21 @@
+         final boolean xSmaller = Math.abs(x) < Math.abs(z);
+ 
+         if (xSmaller && z != 0.0) {
+-            z = performAABBCollisionsZ(axisalignedbb, z, potentialCollisions);
++            z = performAABBCollisionsZ(axisalignedbb, z, potentialCollisions, context);
+             if (z != 0.0) {
+                 axisalignedbb = offsetZ(axisalignedbb, z);
+             }
+         }
+ 
+         if (x != 0.0) {
+-            x = performAABBCollisionsX(axisalignedbb, x, potentialCollisions);
++            x = performAABBCollisionsX(axisalignedbb, x, potentialCollisions, context);
+             if (!xSmaller && x != 0.0) {
+                 axisalignedbb = offsetX(axisalignedbb, x);
+             }
+         }
+ 
+         if (!xSmaller && z != 0.0) {
+-            z = performAABBCollisionsZ(axisalignedbb, z, potentialCollisions);
++            z = performAABBCollisionsZ(axisalignedbb, z, potentialCollisions, context);
+         }
+ 
+         return new Vec3(x, y, z);
+@@ -1870,9 +1915,10 @@
+         double x = moveVector.x;
+         double y = moveVector.y;
+         double z = moveVector.z;
++        final MovementCollisionContext context = createMovementCollisionContext(moveVector, aabbs);
+ 
+         if (y != 0.0) {
+-            y = performAABBCollisionsY(axisalignedbb, y, aabbs);
++            y = performAABBCollisionsY(axisalignedbb, y, aabbs, context);
+             y = performVoxelCollisionsY(axisalignedbb, y, voxels);
+             if (y != 0.0) {
+                 axisalignedbb = offsetY(axisalignedbb, y);
+@@ -1882,7 +1928,7 @@
+         final boolean xSmaller = Math.abs(x) < Math.abs(z);
+ 
+         if (xSmaller && z != 0.0) {
+-            z = performAABBCollisionsZ(axisalignedbb, z, aabbs);
++            z = performAABBCollisionsZ(axisalignedbb, z, aabbs, context);
+             z = performVoxelCollisionsZ(axisalignedbb, z, voxels);
+             if (z != 0.0) {
+                 axisalignedbb = offsetZ(axisalignedbb, z);
+@@ -1890,7 +1936,7 @@
+         }
+ 
+         if (x != 0.0) {
+-            x = performAABBCollisionsX(axisalignedbb, x, aabbs);
++            x = performAABBCollisionsX(axisalignedbb, x, aabbs, context);
+             x = performVoxelCollisionsX(axisalignedbb, x, voxels);
+             if (!xSmaller && x != 0.0) {
+                 axisalignedbb = offsetX(axisalignedbb, x);
+@@ -1898,7 +1944,7 @@
+         }
+ 
+         if (!xSmaller && z != 0.0) {
+-            z = performAABBCollisionsZ(axisalignedbb, z, aabbs);
++            z = performAABBCollisionsZ(axisalignedbb, z, aabbs, context);
+             z = performVoxelCollisionsZ(axisalignedbb, z, voxels);
+         }
+ 

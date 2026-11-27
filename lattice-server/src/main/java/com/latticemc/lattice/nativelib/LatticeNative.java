@@ -51,7 +51,7 @@ public final class LatticeNative {
     public static String cpuSummary() { return safeCpuSummary(); }
 
     public static void logFallbackOnce(String module, String detail) {
-        if (!FALLBACK_WARNINGS.add(module)) return;
+        if (FALLBACK_WARNINGS.contains(module) || !FALLBACK_WARNINGS.add(module)) return;
         if (detail == null || detail.isBlank()) {
             LOGGER.warn("Lattice module '{}' fell back to JVM implementation.", module);
             return;

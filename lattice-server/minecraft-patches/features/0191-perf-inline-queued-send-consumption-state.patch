@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 16:01:22 +0800
+Subject: [PATCH] Inline queued action consumption state
+
+Replace each queued action's AtomicBoolean with an inline volatile field
+and one shared updater. Preserve the existing CAS claim and volatile read
+semantics for packet sends, connection callbacks and deferred flushes.
+
+---
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 21e891ecdb90a1828428441aef9c2593253751f8..5d806fee98f060399f25a6fa73480bef72fac1f4 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -926,7 +926,11 @@
+ 
+     private static class WrappedConsumer implements Consumer<Connection> {
+         private final Consumer<Connection> delegate;
+-        private final java.util.concurrent.atomic.AtomicBoolean consumed = new java.util.concurrent.atomic.AtomicBoolean(false);
++        // Lattice start - Inline queued action consumption state
++        private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<WrappedConsumer> CONSUMED_UPDATER =
++            java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(WrappedConsumer.class, "consumed");
++        private volatile int consumed;
++        // Lattice end - Inline queued action consumption state
+ 
+         private WrappedConsumer(final Consumer<Connection> delegate) {
+             this.delegate = delegate;
+@@ -938,11 +942,11 @@
+         }
+ 
+         public boolean tryMarkConsumed() {
+-            return consumed.compareAndSet(false, true);
++            return CONSUMED_UPDATER.compareAndSet(this, 0, 1); // Lattice - Inline queued action consumption state
+         }
+ 
+         public boolean isConsumed() {
+-            return consumed.get();
++            return this.consumed != 0; // Lattice - Inline queued action consumption state
+         }
+     }
+ 

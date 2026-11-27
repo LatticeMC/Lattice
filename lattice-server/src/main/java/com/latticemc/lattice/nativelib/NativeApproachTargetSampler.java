@@ -32,16 +32,16 @@ public final class NativeApproachTargetSampler {
 
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount)) {
             LatticeNative.ensureLoaded();
+            if (LatticeNative.isLoaded()) {
+                return nativeSampleApproachTarget(candidateXyz, candidateCount,
+                        selfX, selfY, selfZ,
+                        targetX, targetY, targetZ,
+                        obstacleAabbs, obstacleCount,
+                        preferredDistance,
+                        minClearance);
+            }
+            LatticeNative.logFallbackOnce("approach_target_sampler", "native approach target sampler unavailable");
         }
-        if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount) && LatticeNative.isLoaded()) {
-            return nativeSampleApproachTarget(candidateXyz, candidateCount,
-                    selfX, selfY, selfZ,
-                    targetX, targetY, targetZ,
-                    obstacleAabbs, obstacleCount,
-                    preferredDistance,
-                    minClearance);
-        }
-        LatticeNative.logFallbackOnce("approach_target_sampler", "native approach target sampler unavailable");
         return javaSampleApproachTarget(candidateXyz, candidateCount,
                 selfX, selfY, selfZ,
                 targetX, targetY, targetZ,
