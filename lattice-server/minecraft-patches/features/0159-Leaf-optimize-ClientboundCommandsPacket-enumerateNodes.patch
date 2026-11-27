@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 08:45:00 +0800
+Subject: [PATCH] Leaf 0311: optimize command node enumeration
+
+Leaf source: hayanesuru <hayanesuru@outlook.jp>
+
+Leaf patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0311-optimize-ClientboundCommandsPacket-enumerateNodes.patch
+
+Leaf license: MIT.
+
+diff --git a/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java b/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
+--- a/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundCommandsPacket.java
+@@ -84,11 +84,12 @@ public class ClientboundCommandsPacket implements Packet<ClientGamePacketListener
+         CommandNode<S> commandNode;
+         while ((commandNode = queue.poll()) != null) {
+-            if (!map.containsKey(commandNode)) {
+-                int size = map.size();
+-                map.put(commandNode, size);
+-                queue.addAll(commandNode.getChildren());
+-                if (commandNode.getRedirect() != null) {
+-                    queue.add(commandNode.getRedirect());
+-                }
+-            }
++            int id = map.size();
++            map.computeIfAbsent(commandNode, node1 -> {
++                CommandNode<S> command = (CommandNode<S>)node1;
++                queue.addAll(command.getChildren());
++                if (command.getRedirect() != null) {
++                    queue.add(command.getRedirect());
++                }
++                return id;
++            });
+         }
