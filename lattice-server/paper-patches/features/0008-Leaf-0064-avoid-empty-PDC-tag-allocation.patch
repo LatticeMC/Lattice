@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:24:00 +0800
+Subject: [PATCH] Leaf 0064: avoid empty PDC tag allocation
+
+Adapted from Leaf 0064 "Create tag instance for pdc view only when necessary".
+Original author: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>.
+Original license: MIT.
+Source: https://github.com/Winds-Studio/Leaf/blob/dd941194f665323f6b3f8bfb2be496b52713f4bc/leaf-server/paper-patches/features/0064-Create-tag-instance-for-pdc-view-only-when-necessary.patch
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/CraftItemStack.java
+@@ -483,12 +483,12 @@ public final class CraftItemStack extends ItemStack {
+     public static final String PDC_CUSTOM_DATA_KEY = "PublicBukkitValues";
+     private net.minecraft.nbt.CompoundTag getPdcTag() {
+         if (this.handle == null) {
+-            return new net.minecraft.nbt.CompoundTag();
++            return null;
+         }
+         final net.minecraft.world.item.component.CustomData customData = this.handle.getOrDefault(DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.EMPTY);
+         // getUnsafe is OK here because we are only ever *reading* the data so immutability is preserved
+         //noinspection deprecation
+-        return customData.getUnsafe().getCompoundOrEmpty(PDC_CUSTOM_DATA_KEY);
++        return customData.getUnsafe().getCompound(PDC_CUSTOM_DATA_KEY).orElse(null);
+     }
+ 
+     private static final org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry REGISTRY = new org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry();
+@@ -497,16 +497,19 @@ public final class CraftItemStack extends ItemStack {
+ 
+         @Override
+         public int getSize() {
+-            return CraftItemStack.this.getPdcTag().size();
++            final net.minecraft.nbt.CompoundTag tag = CraftItemStack.this.getPdcTag();
++            return tag != null ? tag.size() : 0;
+         }
+ 
+         @Override
+         public net.minecraft.nbt.CompoundTag toTagCompound() {
+-            return CraftItemStack.this.getPdcTag();
++            final net.minecraft.nbt.CompoundTag tag = CraftItemStack.this.getPdcTag();
++            return tag != null ? tag : new net.minecraft.nbt.CompoundTag();
+         }
+ 
+         @Override
+         public net.minecraft.nbt.Tag getTag(final String key) {
+-            return CraftItemStack.this.getPdcTag().get(key);
++            final net.minecraft.nbt.CompoundTag tag = CraftItemStack.this.getPdcTag();
++            return tag != null ? tag.get(key) : null;
+         }
+     };
+*** End Patch
