@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:50:00 +0800
+Subject: [PATCH] Leaf 0016: cache CraftServer worlds by UUID
+
+Adapted from Leaf 0016 "CraftBukkit UUID to world map".
+Original author: Martijn Muijsers <martijnmuijsers@live.nl>.
+Original license: GPL-3.0-only.
+Source: https://github.com/Winds-Studio/Leaf/blob/2d9e7eb7552501a263a4b0ad1d299ab53520153a/leaf-server/paper-patches/features/0016-CraftBukkit-UUID-to-world-map.patch
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -277,6 +277,7 @@ public final class CraftServer implements Server {
+     final DedicatedServer console;
+     private final DedicatedPlayerList playerList;
+     private final Map<String, World> worlds = new LinkedHashMap<>();
++    private final it.unimi.dsi.fastutil.objects.Object2ObjectMap<UUID, World> worldsByUUID = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
+     private YamlConfiguration configuration;
+     private YamlConfiguration commandsConfiguration;
+     private final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+@@ -1398,6 +1399,7 @@ public final class CraftServer implements Server {
+             this.getLogger().log(Level.SEVERE, null, ex);
+         }
+ 
++        this.worldsByUUID.remove(world.getUID());
+         this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
+         this.console.removeLevel(handle);
+         return true;
+@@ -1408,12 +1410,7 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public World getWorld(UUID uid) {
+-        for (World world : this.worlds.values()) {
+-            if (world.getUID().equals(uid)) {
+-                return world;
+-            }
+-        }
+-        return null;
++        return this.worldsByUUID.get(uid);
+     }
+ 
+     @Override
+@@ -1428,5 +1425,6 @@ public final class CraftServer implements Server {
+             System.out.println("World " + world.getName() + " is a duplicate of another world and has been prevented from loading. Please delete the uid.dat file from " + world.getName() + "'s world directory if you want to be able to load the duplicate world.");
+             return;
+         }
++        this.worldsByUUID.put(world.getUID(), world);
+         this.worlds.put(world.getName().toLowerCase(Locale.ROOT), world);
+     }
+*** End Patch
