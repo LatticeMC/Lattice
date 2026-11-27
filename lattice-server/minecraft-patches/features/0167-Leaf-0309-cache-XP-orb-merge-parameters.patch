@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 22:58:00 +0800
+Subject: [PATCH] Leaf 0309: cache XP orb merge parameters
+
+Adapted from Leaf 0309 "Cache XP orb merge parameters".
+Original author: HaHaWTH <102713261+HaHaWTH@users.noreply.github.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0309-Cache-XP-orb-merge-parameters.patch
+License: GPL-3.0-only (https://www.gnu.org/licenses/gpl-3.0.html)
+
+Additional term under GNU GPLv3 section 7(b):
+
+Any copy or modified version containing a substantial portion of the
+original contributions in this patch must preserve the following
+author attribution in the patch header, source code, or another
+prominent legal notice accompanying the corresponding source:
+
+Original patch by HaHaWTH <102713261+HaHaWTH@users.noreply.github.com>
+
+diff --git a/net/minecraft/world/entity/ExperienceOrb.java b/net/minecraft/world/entity/ExperienceOrb.java
+index c655689cdd2d4e655dfc872edd231dcdfb7c0995..07d2c1f003d2ff29a6867c67caec510b285f209a 100644
+--- a/net/minecraft/world/entity/ExperienceOrb.java
++++ b/net/minecraft/world/entity/ExperienceOrb.java
+@@ -242,9 +242,15 @@ public class ExperienceOrb extends Entity {
+ 
+     private void scanForMerges() {
+         if (this.level() instanceof ServerLevel) {
+-            for (ExperienceOrb experienceOrb : this.level()
+-                .getEntities(EntityTypeTest.forClass(ExperienceOrb.class), this.getBoundingBox().inflate(0.5), this::canMerge)) {
++            // Lattice start - Leaf: cache XP orb merge parameters
++            int groupsPerArea = io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA);
++            int id = this.getId();
++            int value = this.getValue();
++            for (ExperienceOrb experienceOrb : this.level().getEntities(
++                EntityTypeTest.forClass(ExperienceOrb.class), this.getBoundingBox().inflate(0.5), orb -> orb != this && canMerge(orb, id, value, groupsPerArea)
++            )) {
+                 this.merge(experienceOrb);
+             }
++            // Lattice end - Leaf: cache XP orb merge parameters
+         }
+     }
+@@ -271,10 +276,13 @@ public class ExperienceOrb extends Entity {
+     private static boolean tryMergeToExisting(ServerLevel level, Vec3 pos, int amount) {
+         // Paper - TODO some other event for this kind of merge
+         AABB aabb = AABB.ofSize(pos, 1.0, 1.0, 1.0);
+-        int randomInt = level.getRandom().nextInt(io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA)); // Paper - Configure how many orb groups per area
++        // Lattice start - Leaf: cache XP orb merge parameters
++        int groupsPerArea = io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA);
++        int randomInt = level.getRandom().nextInt(groupsPerArea); // Paper - Configure how many orb groups per area
+         List<ExperienceOrb> entities = level.getEntities(
+-            EntityTypeTest.forClass(ExperienceOrb.class), aabb, experienceOrb1 -> canMerge(experienceOrb1, randomInt, amount)
++            EntityTypeTest.forClass(ExperienceOrb.class), aabb, experienceOrb1 -> canMerge(experienceOrb1, randomInt, amount, groupsPerArea)
+         );
++        // Lattice end - Leaf: cache XP orb merge parameters
+         if (!entities.isEmpty()) {
+             ExperienceOrb experienceOrb = entities.get(0);
+             experienceOrb.count++;
+@@ -285,13 +294,11 @@ public class ExperienceOrb extends Entity {
+         }
+     }
+ 
+-    private boolean canMerge(ExperienceOrb orb) {
+-        return orb != this && canMerge(orb, this.getId(), this.getValue());
+-    }
+-
+-    private static boolean canMerge(ExperienceOrb orb, int amount, int other) {
+-        return !orb.isRemoved() && (orb.getId() - amount) % io.papermc.paper.configuration.GlobalConfiguration.get().misc.xpOrbGroupsPerArea.or(ORB_GROUPS_PER_AREA) == 0 && orb.getValue() == other; // Paper - Configure how many orbs will merge together
++    // Lattice start - Leaf: cache XP orb merge parameters
++    private static boolean canMerge(ExperienceOrb orb, int id, int value, int groupsPerArea) {
++        return !orb.isRemoved() && (orb.getId() - id) % groupsPerArea == 0 && orb.getValue() == value; // Paper - Configure how many orbs will merge together
+     }
++    // Lattice end - Leaf: cache XP orb merge parameters
+ 
+     private void merge(ExperienceOrb orb) {
+         // Paper start - call orb merge event
