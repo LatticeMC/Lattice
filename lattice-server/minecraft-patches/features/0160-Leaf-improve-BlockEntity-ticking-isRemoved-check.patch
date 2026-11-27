@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 09:15:00 +0800
+Subject: [PATCH] Leaf 0196: improve BlockEntity ticking isRemoved check
+
+Leaf source: kidofcubes <kidofcubes@gmail.com>
+
+Leaf patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0196-Improve-BlockEntity-ticking-isRemoved-check.patch
+
+Leaf license: MIT. Lattice adaptation keeps the custom-ticker fallback and
+clears the cached block entity whenever a wrapper is rebound away from a
+BoundTickingBlockEntity.
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -1051,16 +1051,23 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
+         private TickingBlockEntity ticker;
+         private BlockPos cachedPos; // Leaf - Cache tile entity position
++        private @Nullable BlockEntity blockEntityReference; // Leaf - Improve BlockEntity ticking isRemoved check
+ 
+         RebindableTickingBlockEntityWrapper(TickingBlockEntity ticker) {
+             this.ticker = ticker;
+             this.cachedPos = this.ticker.getPos(); // Leaf - Cache tile entity position
++            this.blockEntityReference = ticker instanceof LevelChunk.BoundTickingBlockEntity<?> boundTicker
++                ? boundTicker.blockEntity
++                : null;
+         }
+ 
+         void rebind(TickingBlockEntity ticker) {
+             this.ticker = ticker;
+             this.cachedPos = this.ticker.getPos(); // Leaf - Cache tile entity position
++            this.blockEntityReference = ticker instanceof LevelChunk.BoundTickingBlockEntity<?> boundTicker
++                ? boundTicker.blockEntity
++                : null;
+         }
+ 
+         @Override
+@@ -1070,6 +1081,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+         @Override
+         public boolean isRemoved() {
++            if (this.blockEntityReference != null) {
++                return this.blockEntityReference.isRemoved();
++            }
++
+             return this.ticker.isRemoved();
+         }
+ 
