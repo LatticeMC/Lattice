@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 10:27:50 +0800
+Subject: [PATCH] Leaf 0284: reduce enchantment allocations
+
+Leaf patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0284-reduce-enchantment-allocations.patch
+
+Leaf license: MIT. Missing effect lists are immutable empty lists, so avoiding
+the LootContext construction preserves visible behavior. Keep the public
+ItemEnchantments entrySet() unmodifiable and expose the backing sorted view
+only within this package for EnchantmentHelper's read-only iteration.
+
+diff --git a/net/minecraft/world/item/enchantment/Enchantment.java b/net/minecraft/world/item/enchantment/Enchantment.java
+--- a/net/minecraft/world/item/enchantment/Enchantment.java
++++ b/net/minecraft/world/item/enchantment/Enchantment.java
+@@ -194,9 +194,15 @@ public record Enchantment(Component description, Enchantment.EnchantmentDefiniti
+     }
+ 
+     public boolean isImmuneToDamage(ServerLevel level, int enchantmentLevel, Entity entity, DamageSource damageSource) {
++        // Leaf start - reduce enchantment allocations
++        List<ConditionalEffect<DamageImmunity>> damageImmunityEffects = this.getEffects(EnchantmentEffectComponents.DAMAGE_IMMUNITY);
++        if (damageImmunityEffects.isEmpty()) {
++            return false;
++        }
++        // Leaf end - reduce enchantment allocations
+         LootContext lootContext = damageContext(level, enchantmentLevel, entity, damageSource);
+ 
+-        for (ConditionalEffect<DamageImmunity> conditionalEffect : this.getEffects(EnchantmentEffectComponents.DAMAGE_IMMUNITY)) {
++        for (ConditionalEffect<DamageImmunity> conditionalEffect : damageImmunityEffects) { // Leaf - reduce enchantment allocations
+             if (conditionalEffect.matches(lootContext)) {
+                 return true;
+             }
+@@ -341,8 +347,14 @@ public record Enchantment(Component description, Enchantment.EnchantmentDefiniti
+     }
+ 
+     public void tick(ServerLevel level, int enchantmentLevel, EnchantedItemInUse item, Entity entity) {
++        // Leaf start - reduce enchantment allocations
++        List<ConditionalEffect<EnchantmentEntityEffect>> tickEffects = this.getEffects(EnchantmentEffectComponents.TICK);
++        if (tickEffects.isEmpty()) {
++            return;
++        }
++        // Leaf end - reduce enchantment allocations
+         applyEffects(
+-            this.getEffects(EnchantmentEffectComponents.TICK),
++            tickEffects,
+             entityContext(level, enchantmentLevel, entity, entity.position()),
+             enchantmentEntityEffect -> enchantmentEntityEffect.apply(level, enchantmentLevel, item, entity, entity.position())
+         );
+diff --git a/net/minecraft/world/item/enchantment/EnchantmentHelper.java b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+--- a/net/minecraft/world/item/enchantment/EnchantmentHelper.java
++++ b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+@@ -131,7 +131,7 @@ public class EnchantmentHelper {
+     private static void runIterationOnItem(ItemStack stack, EnchantmentHelper.EnchantmentVisitor visitor) {
+         ItemEnchantments itemEnchantments = stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
+ 
+-        for (Entry<Holder<Enchantment>> entry : itemEnchantments.entrySet()) {
++        for (Entry<Holder<Enchantment>> entry : itemEnchantments.lattice$entrySet()) { // Leaf - reduce enchantment allocations
+             visitor.accept(entry.getKey(), entry.getIntValue());
+         }
+     }
+@@ -142,7 +142,7 @@ public class EnchantmentHelper {
+             if (itemEnchantments != null && !itemEnchantments.isEmpty()) {
+                 EnchantedItemInUse enchantedItemInUse = new EnchantedItemInUse(stack, slot, entity);
+ 
+-                for (Entry<Holder<Enchantment>> entry : itemEnchantments.entrySet()) {
++                for (Entry<Holder<Enchantment>> entry : itemEnchantments.lattice$entrySet()) { // Leaf - reduce enchantment allocations
+                     Holder<Enchantment> holder = entry.getKey();
+                     if (holder.value().matchingSlot(slot)) {
+                         visitor.accept(holder, entry.getIntValue(), enchantedItemInUse);
+diff --git a/net/minecraft/world/item/enchantment/ItemEnchantments.java b/net/minecraft/world/item/enchantment/ItemEnchantments.java
+--- a/net/minecraft/world/item/enchantment/ItemEnchantments.java
++++ b/net/minecraft/world/item/enchantment/ItemEnchantments.java
+@@ -1,6 +1,7 @@
+ package net.minecraft.world.item.enchantment;
+ 
+ import com.mojang.serialization.Codec;
++import it.unimi.dsi.fastutil.objects.ObjectSortedSet;
+ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.Object2IntMap.Entry;
+ import java.util.Collections;
+@@ -99,6 +100,12 @@ public class ItemEnchantments implements TooltipProvider {
+         return Collections.unmodifiableSet(this.enchantments.object2IntEntrySet());
+     }
+ 
++    // Leaf start - reduce enchantment allocations
++    ObjectSortedSet<Entry<Holder<Enchantment>>> lattice$entrySet() {
++        return this.enchantments.object2IntEntrySet();
++    }
++    // Leaf end - reduce enchantment allocations
++
+     public int size() {
+         return this.enchantments.size();
+     }
