@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:58:00 +0800
+Subject: [PATCH] Leaf 0055: optimize CraftBlockData state string
+
+Adapted from Leaf 0055 "Paw optimization".
+Original author: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>.
+Source: https://github.com/Winds-Studio/Leaf/blob/dd941194f665323f6b3f8bfb2be496b52713f4bc/leaf-server/paper-patches/features/0055-Paw-optimization.patch
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+--- a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+@@ -6,10 +6,10 @@ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.ImmutableSet;
+ import com.mojang.brigadier.StringReader;
+ import com.mojang.brigadier.exceptions.CommandSyntaxException;
+ import java.util.HashMap;
++import java.util.Iterator;
+ import java.util.Map;
+ import java.util.Set;
+-import java.util.stream.Collectors;
+ import net.minecraft.commands.arguments.blocks.BlockStateParser;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+@@ -244,7 +244,12 @@ public class CraftBlockData implements BlockData {
+ 
+         if (!states.isEmpty()) {
+             stateString.append('[');
+-            stateString.append(states.entrySet().stream().map(StateHolder.PROPERTY_ENTRY_TO_STRING_FUNCTION).collect(Collectors.joining(",")));
++            for (final Iterator<Map.Entry<Property<?>, Comparable<?>>> iterator = states.entrySet().iterator(); iterator.hasNext();) {
++                stateString.append(StateHolder.PROPERTY_ENTRY_TO_STRING_FUNCTION.apply(iterator.next()));
++                if (iterator.hasNext()) {
++                    stateString.append(',');
++                }
++            }
+             stateString.append(']');
+         }
+ 
+*** End Patch
