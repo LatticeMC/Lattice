@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:12:00 +0800
+Subject: [PATCH] Leaf 0063: use optimized CraftBukkit collections
+
+Adapted from Leaf 0063 "Use optimized collections in CB classes".
+Original author: OverwriteMC <artyom030803@gmail.com>.
+Original license: MIT.
+Source: https://github.com/Winds-Studio/Leaf/blob/f8382c7814277be6665ad6c5330ce75b37c1c0a0/leaf-server/paper-patches/features/0063-Use-optimized-collections-in-CB-classes.patch
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
+@@ -68,7 +68,7 @@ public final class CraftBlockStates {
+         }
+     }
+ 
+-    private static final Map<Material, BlockStateFactory<?>> FACTORIES = new HashMap<>();
++    private static final Map<Material, BlockStateFactory<?>> FACTORIES = new java.util.EnumMap<>(Material.class); // Lattice - Leaf: optimized CraftBukkit collections
+     private static final BlockStateFactory<?> DEFAULT_FACTORY = new BlockStateFactory<>(CraftBlockState.class) {
+         @Override
+         public CraftBlockState createBlockState(World world, BlockPos pos, net.minecraft.world.level.block.state.BlockState state, BlockEntity blockEntity) {
+@@ -78,7 +78,7 @@ public final class CraftBlockStates {
+         }
+     };
+ 
+-    private static final Map<BlockEntityType<?>, BlockStateFactory<?>> FACTORIES_BY_BLOCK_ENTITY_TYPE = new HashMap<>();
++    private static final Map<BlockEntityType<?>, BlockStateFactory<?>> FACTORIES_BY_BLOCK_ENTITY_TYPE = new java.util.IdentityHashMap<>(); // Lattice - Leaf: optimized CraftBukkit collections
+     private static void register(BlockEntityType<?> type, BlockStateFactory<?> factory) {
+         FACTORIES_BY_BLOCK_ENTITY_TYPE.put(type, factory);
+     }
+diff --git a/src/main/java/org/bukkit/craftbukkit/boss/CraftBossBar.java b/src/main/java/org/bukkit/craftbukkit/boss/CraftBossBar.java
+--- a/src/main/java/org/bukkit/craftbukkit/boss/CraftBossBar.java
++++ b/src/main/java/org/bukkit/craftbukkit/boss/CraftBossBar.java
+@@ -47,7 +47,7 @@ public class CraftBossBar implements BossBar {
+     }
+ 
+     private void initialize() {
+-        this.flags = new HashMap<>();
++        this.flags = new java.util.EnumMap<>(BarFlag.class); // Lattice - Leaf: optimized CraftBukkit collections
+         this.flags.put(BarFlag.DARKEN_SKY, new FlagContainer(this.handle::shouldDarkenScreen, this.handle::setDarkenScreen));
+         this.flags.put(BarFlag.PLAY_BOSS_MUSIC, new FlagContainer(this.handle::shouldPlayBossMusic, this.handle::setPlayBossMusic));
+         this.flags.put(BarFlag.CREATE_FOG, new FlagContainer(this.handle::shouldCreateWorldFog, this.handle::setCreateWorldFog));
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntityTypes.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntityTypes.java
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntityTypes.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntityTypes.java
+@@ -271,7 +271,7 @@ public final class CraftEntityTypes {
+     };
+     // Paper end - respect randomizeData
+-    private static final Map<Class<?>, EntityTypeData<?, ?>> CLASS_TYPE_DATA = new HashMap<>();
+-    private static final Map<EntityType, EntityTypeData<?, ?>> ENTITY_TYPE_DATA = new HashMap<>();
++    private static final Map<Class<?>, EntityTypeData<?, ?>> CLASS_TYPE_DATA = new java.util.IdentityHashMap<>();
++    private static final Map<EntityType, EntityTypeData<?, ?>> ENTITY_TYPE_DATA = new java.util.EnumMap<>(EntityType.class);
+ 
+     static {
+         // Living
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/util/CraftInventoryCreator.java b/src/main/java/org/bukkit/craftbukkit/inventory/util/CraftInventoryCreator.java
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/util/CraftInventoryCreator.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/util/CraftInventoryCreator.java
+@@ -11,6 +11,6 @@ public final class CraftInventoryCreator {
+ 
+     private final CraftCustomInventoryConverter defaultConverter = new CraftCustomInventoryConverter();
+-    private final Map<InventoryType, InventoryConverter> converterMap = new HashMap<>();
++    private final Map<InventoryType, InventoryConverter> converterMap = new java.util.EnumMap<>(InventoryType.class); // Lattice - Leaf: optimized CraftBukkit collections
+ 
+     private CraftInventoryCreator() {
+         this.converterMap.put(InventoryType.CHEST, this.defaultConverter);
