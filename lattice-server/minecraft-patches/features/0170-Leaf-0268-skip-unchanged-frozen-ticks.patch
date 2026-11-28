@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hayanesuru <hayanesuru@outlook.jp>
+Date: Sat, 30 Aug 2025 20:31:35 +0900
+Subject: [PATCH] Leaf 0268: skip unchanged frozen ticks
+
+
+License: MIT (Leaf default patch license).
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0268-Only-update-frozen-ticks-if-changed.patch
+
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index cd63276..6975694 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3813,7 +3813,13 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (this.level() instanceof ServerLevel serverLevel) {
+             profilerFiller.push("freezing");
+             if ((!this.isInPowderSnow || !this.canFreeze()) && !this.freezeLocked) { // Paper - Freeze Tick Lock API
+-                this.setTicksFrozen(Math.max(0, this.getTicksFrozen() - 2));
++                // Lattice start - Leaf: avoid an unchanged synchronized data write
++                int ticksFrozen = this.getTicksFrozen();
++                int newTicksFrozen = Math.max(0, ticksFrozen - 2);
++                if (ticksFrozen != newTicksFrozen) {
++                    this.setTicksFrozen(newTicksFrozen);
++                }
++                // Lattice end - Leaf: avoid an unchanged synchronized data write
+             }
+
+             this.removeFrost();
