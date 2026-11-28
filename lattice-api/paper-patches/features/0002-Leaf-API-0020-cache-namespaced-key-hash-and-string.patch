@@ -55,10 +55,9 @@ index 57d95e22db8c6b925fc96cf1a45a5a04366bb517..00000000000000000000000000000000
      /**
 diff --git a/src/test/java/org/bukkit/NamespacedKeyCacheParityTestSuite.java b/src/test/java/org/bukkit/NamespacedKeyCacheParityTestSuite.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/src/test/java/org/bukkit/NamespacedKeyCacheParityTestSuite.java
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,52 @@
 +package org.bukkit;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -70,6 +69,21 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +import org.junit.jupiter.api.Test;
 +
 +class NamespacedKeyCacheParityTestSuite {
++    @Test
++    void realZeroHashRemainsIdempotentDespiteTheUncachedSentinel() throws ReflectiveOperationException {
++        NamespacedKey key = new NamespacedKey("lattice", "daf_3zs");
++        assertEquals(0, 31 * "lattice".hashCode() + "daf_3zs".hashCode());
++        Field cachedHash = NamespacedKey.class.getDeclaredField("hash");
++        cachedHash.setAccessible(true);
++
++        for (int i = 0; i < 8; i++) {
++            assertEquals(0, key.hashCode());
++            assertEquals(0, cachedHash.getInt(key));
++            assertEquals("lattice:daf_3zs", key.toString());
++            assertEquals(new NamespacedKey("lattice", "daf_3zs"), key);
++        }
++    }
++
 +    @Test
 +    void cachesStableHashCodeAndStringWithoutChangingTheirValues() throws ReflectiveOperationException {
 +        NamespacedKey key = new NamespacedKey("lattice", "cached-key");
