@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 27 Nov 2026 23:00:00 +0800
+Subject: [PATCH] Leaf API 0023: avoid ASCII material match regex
+
+Adapted from Leaf API 0023 "Avoid regex in Material#matchMaterial".
+Original author: MrlingXD <90316914+wling-art@users.noreply.github.com>.
+Original license: MIT.
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-api/paper-patches/features/0023-Avoid-regex-in-Material-matchMaterial.patch
+
+Fuse ASCII uppercasing and filtering into a lazy char[] pass. Any non-ASCII
+input uses the original Locale.ROOT uppercase and regex behavior unchanged.
+
+diff --git a/src/main/java/org/bukkit/Material.java b/src/main/java/org/bukkit/Material.java
+index fb60d26e377a714eb37c0030e5333d7febb86189..210664ea607cf075a9a932ea92be28535903aba3 100644
+--- a/src/main/java/org/bukkit/Material.java
++++ b/src/main/java/org/bukkit/Material.java
+@@ -3084,12 +3084,54 @@ public enum Material implements Keyed, Translatable, net.kyori.adventure.transla
+             filtered = filtered.substring((NamespacedKey.MINECRAFT + ":").length());
+         }
+
+-        filtered = filtered.toUpperCase(Locale.ROOT);
+-
+-        filtered = filtered.replaceAll("\\s+", "_").replaceAll("\\W", "");
++        filtered = matchMaterialStrip(filtered); // Lattice - Leaf API 0023: avoid regex in Material#matchMaterial
+         return getMaterial(filtered, legacyName);
+     }
+
++    // Lattice start - Leaf API 0023: avoid regex in Material#matchMaterial
++    private static String matchMaterialStrip(final String filtered) {
++        final int len = filtered.length();
++        char[] buf = null;
++        int w = 0;
++        for (int i = 0; i < len; i++) {
++            final char c = filtered.charAt(i);
++
++            if (c > 0x7F) {
++                return filtered.toUpperCase(Locale.ROOT).replaceAll("\\s+", "_").replaceAll("\\W", "");
++            }
++            if ((char) (c - 'A') <= 25 || (char) (c - '0') <= 9 || c == '_') {
++                if (buf == null) {
++                    continue;
++                }
++                buf[w++] = c;
++                continue;
++            }
++            if (buf == null) {
++                buf = new char[len];
++                filtered.getChars(0, i, buf, 0);
++                w = i;
++            }
++            if ((char) (c - 'a') <= 25) {
++                buf[w++] = (char) (c - 32);
++                continue;
++            }
++            if (isMatchMaterialWhitespace(c)) {
++                if (i == 0 || !isMatchMaterialWhitespace(filtered.charAt(i - 1))) {
++                    buf[w++] = '_';
++                }
++            }
++        }
++        if (buf == null) {
++            return filtered;
++        }
++        return new String(buf, 0, w);
++    }
++
++    private static boolean isMatchMaterialWhitespace(final char c) {
++        return c == ' ' || c == '\t' || c == '\n' || c == 0x0B || c == '\f' || c == '\r';
++    }
++    // Lattice end - Leaf API 0023: avoid regex in Material#matchMaterial
++
+     static {
+         for (Material material : values()) {
+             BY_NAME.put(material.name(), material);
+diff --git a/src/test/java/org/bukkit/MaterialMatchMaterialParityTestSuite.java b/src/test/java/org/bukkit/MaterialMatchMaterialParityTestSuite.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/org/bukkit/MaterialMatchMaterialParityTestSuite.java
+@@ -0,0 +1,110 @@
++package org.bukkit;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
++
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.util.Locale;
++import java.util.Random;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++class MaterialMatchMaterialParityTestSuite {
++    private static final Method MATCH_MATERIAL_STRIP = getMatchMaterialStrip();
++
++    @Test
++    void returnsTheOriginalStringForAlreadyCanonicalAsciiInput() {
++        String input = "GRASS_BLOCK";
++
++        assertSame(input, optimizedStrip(input));
++    }
++
++    @Test
++    void matchesLegacyRegexOracleForEveryAsciiCharacter() {
++        for (int value = Character.MIN_VALUE; value <= 0x7F; value++) {
++            String character = String.valueOf((char) value);
++            assertStripMatchesLegacyRegex(character);
++            assertStripMatchesLegacyRegex("a" + character + "z");
++            assertStripMatchesLegacyRegex("a" + character + character + "z");
++        }
++    }
++
++    @Test
++    void matchesLegacyRegexOracleForFixedSeedMixedInputs() {
++        String[] fragments = {"a", "Z", "0", "_", " ", "\t", "\n", "!", "-", ":", "\u00DF", "\u0130", "\uFB00", "\u00A0", "\uD83D\uDE00"};
++        Random random = new Random(0x4C415454494345L);
++
++        for (int sample = 0; sample < 512; sample++) {
++            StringBuilder input = new StringBuilder();
++            for (int part = 0, parts = 1 + random.nextInt(32); part < parts; part++) {
++                input.append(fragments[random.nextInt(fragments.length)]);
++            }
++            assertStripMatchesLegacyRegex(input.toString());
++        }
++    }
++
++    @Test
++    void fallsBackToTheLegacyUnicodeExpansionBehavior() {
++        String input = "gra\u00DF block";
++
++        assertEquals("GRASS_BLOCK", legacyRegexOracleStrip(input));
++        assertEquals("GRASS_BLOCK", optimizedStrip(input));
++        assertEquals(Material.GRASS_BLOCK, Material.matchMaterial("minecraft:" + input));
++    }
++
++    @Test
++    void preservesNamespaceLegacyAndNullBehavior() {
++        assertEquals(Material.STONE, Material.matchMaterial("minecraft:stone"));
++        assertEquals(legacyRegexOracleMatch("minecraft:stone", false), Material.matchMaterial("minecraft:stone"));
++        assertNull(Material.matchMaterial("Minecraft:stone"));
++
++        UnsafeValues unsafe = mock(UnsafeValues.class);
++        when(unsafe.fromLegacy(Material.LEGACY_STONE)).thenReturn(Material.STONE);
++        try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
++            bukkit.when(Bukkit::getUnsafe).thenReturn(unsafe);
++            assertEquals(Material.STONE, Material.matchMaterial("stone", true));
++            assertEquals(legacyRegexOracleMatch("stone", true), Material.matchMaterial("stone", true));
++        }
++        assertThrows(IllegalArgumentException.class, () -> Material.matchMaterial(null, false));
++    }
++
++    private static void assertStripMatchesLegacyRegex(final String input) {
++        assertEquals(legacyRegexOracleStrip(input), optimizedStrip(input), () -> "input=" + input);
++    }
++
++    private static String legacyRegexOracleStrip(final String input) {
++        return input.toUpperCase(Locale.ROOT).replaceAll("\\s+", "_").replaceAll("\\W", "");
++    }
++
++    private static Material legacyRegexOracleMatch(final String name, final boolean legacyName) {
++        String filtered = name;
++        if (filtered.startsWith(NamespacedKey.MINECRAFT + ":")) {
++            filtered = filtered.substring((NamespacedKey.MINECRAFT + ":").length());
++        }
++        return Material.getMaterial(legacyRegexOracleStrip(filtered), legacyName);
++    }
++
++    private static Method getMatchMaterialStrip() {
++        try {
++            Method method = Material.class.getDeclaredMethod("matchMaterialStrip", String.class);
++            method.setAccessible(true);
++            return method;
++        } catch (ReflectiveOperationException exception) {
++            throw new ExceptionInInitializerError(exception);
++        }
++    }
++
++    private static String optimizedStrip(final String input) {
++        try {
++            return (String) MATCH_MATERIAL_STRIP.invoke(null, input);
++        } catch (IllegalAccessException | InvocationTargetException exception) {
++            throw new AssertionError(exception);
++        }
++    }
++}
