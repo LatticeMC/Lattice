@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>
+Date: Sun, 3 Aug 2025 22:29:34 +0800
+Subject: [PATCH] Leaf 0241: skip unobserved block physics events
+
+Adapted from Leaf 0241 "Skip BlockPhysicsEvent if no listeners".
+Original author: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>.
+License: MIT (Leaf default patch license).
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0241-Skip-BlockPhysicsEvent-if-no-listeners.patch
+
+---
+diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
+--- a/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -46,13 +46,17 @@ public interface NeighborUpdater {
+     static void executeUpdate(Level level, BlockState state, BlockPos pos, Block neighborBlock, @Nullable Orientation orientation, boolean movedByPiston, BlockPos sourcePos) {
+         // Paper end - Add source block to BlockPhysicsEvent
+         try {
++            // Lattice start - Leaf: skip BlockPhysicsEvent construction without live handlers
++            if (org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0) {
+             // CraftBukkit start
+             org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(state), org.bukkit.craftbukkit.block.CraftBlock.at(level, sourcePos)); // Paper - Add source block to BlockPhysicsEvent
+             level.getCraftServer().getPluginManager().callEvent(event);
+
+             if (event.isCancelled()) {
+                 return;
+             }
+             // CraftBukkit end
++            }
++            // Lattice end - Leaf: skip BlockPhysicsEvent construction without live handlers
+             state.handleNeighborChanged(level, pos, neighborBlock, orientation, movedByPiston);
+             // Spigot start
+         } catch (StackOverflowError ex) {
