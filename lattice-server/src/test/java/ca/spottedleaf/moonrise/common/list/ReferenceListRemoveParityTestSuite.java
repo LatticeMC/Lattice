@@ -46,6 +46,25 @@ class ReferenceListRemoveParityTestSuite {
         assertFalse(list.remove("missing"));
     }
 
+    @Test
+    void removalUsesReferenceIdentityNotEquals() {
+        String first = new String("same");
+        String equalButDistinct = new String("same");
+        Object second = new Object();
+        Object third = new Object();
+        ReferenceList<Object> list = new ReferenceList<>(new Object[3]);
+        assertTrue(list.add(first));
+        assertTrue(list.add(second));
+        assertTrue(list.add(third));
+
+        assertFalse(list.remove(equalButDistinct));
+        assertEquals(3, list.size());
+
+        assertTrue(list.remove(first));
+        assertEquals(2, list.size());
+        assertArrayEquals(new Object[]{third, second, null}, list.getRawData());
+    }
+
     private static ReferenceList<String> listOf(String... entries) {
         ReferenceList<String> list = new ReferenceList<>(new String[entries.length]);
         for (String entry : entries) {

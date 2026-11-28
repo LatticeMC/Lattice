@@ -84,6 +84,8 @@ class SecondaryPoiSensorParityTestSuite {
         new SecondaryPoiSensor().doTick(context.level(), context.villager());
 
         verify(context.level(), times(405)).getBlockState(any(BlockPos.class));
+        verify(context.professionHolder(), times(1)).value();
+        verify(context.profession(), times(1)).secondaryPoi();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<GlobalPos>> sites = ArgumentCaptor.forClass(List.class);
         verify(context.brain()).setMemory(eq(MemoryModuleType.SECONDARY_JOB_SITE), sites.capture());
@@ -115,9 +117,15 @@ class SecondaryPoiSensorParityTestSuite {
         doReturn(brain).when(villager).getBrain();
         when(villager.getVillagerData()).thenReturn(new VillagerData(null, professionHolder, 1));
         when(villager.blockPosition()).thenReturn(ORIGIN);
-        return new SensorContext(level, villager, brain);
+        return new SensorContext(level, villager, brain, professionHolder, profession);
     }
 
-    private record SensorContext(ServerLevel level, Villager villager, Brain<Villager> brain) {
+    private record SensorContext(
+        ServerLevel level,
+        Villager villager,
+        Brain<Villager> brain,
+        Holder<VillagerProfession> professionHolder,
+        VillagerProfession profession
+    ) {
     }
 }
