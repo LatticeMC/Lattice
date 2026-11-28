@@ -11,6 +11,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableSet;
+import java.util.AbstractList;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -69,9 +70,9 @@ class LeafVillagerOptimizationParityTestSuite {
     }
 
     @Test
-    void findClosestWithNoNearbyEntitiesDoesNotEvaluatePredicate() throws ReflectiveOperationException {
+    void findClosestReturnsImmediatelyForNoNearbyEntities() throws ReflectiveOperationException {
         AtomicInteger predicateChecks = new AtomicInteger();
-        NearestVisibleLivingEntities entities = visibleEntities(List.of(), target -> {
+        NearestVisibleLivingEntities entities = visibleEntities(new EmptyListThatOnlySupportsIsEmpty(), target -> {
             throw new AssertionError("empty nearby entity list must not evaluate visibility");
         });
 
@@ -205,5 +206,22 @@ class LeafVillagerOptimizationParityTestSuite {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
+    }
+
+    private static final class EmptyListThatOnlySupportsIsEmpty extends AbstractList<LivingEntity> {
+        @Override
+        public boolean isEmpty() {
+            return true;
+        }
+
+        @Override
+        public LivingEntity get(int index) {
+            throw new AssertionError("findClosest must return before reading an empty nearby-entity list");
+        }
+
+        @Override
+        public int size() {
+            throw new AssertionError("findClosest must return through the empty-list fast path");
+        }
     }
 }

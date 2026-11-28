@@ -6,7 +6,7 @@ Subject: [PATCH] perf(inventory): remove iterator allocations
 Adapted from Leaf's "Remove iterators from Inventory" patch.
 
 Original author: Taiyou06 <kaandindar21@gmail.com>
-Source: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0182-Remove-iterators-from-Inventory.patch
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0182-Remove-iterators-from-Inventory.patch
 License: MIT
 
 diff --git a/net/minecraft/world/entity/player/Inventory.java b/net/minecraft/world/entity/player/Inventory.java
@@ -21,7 +21,7 @@ index 41e59f3739945ca7f6ab710c993b5c0f15fcd529..c151df35c62d76160f030fe6541da8b5
 +        // Lattice start - Leaf: remove iterators from Inventory (adapted)
 +        // Original author: Taiyou06 <kaandindar21@gmail.com>
 +        // Original license: MIT
-+        // Source: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0182-Remove-iterators-from-Inventory.patch
++        // Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0182-Remove-iterators-from-Inventory.patch
 +        for (int slot = 0, size = this.items.size(); slot < size; slot++) {
 +            ItemStack itemStack = this.items.get(slot);
              if (!itemStack.isEmpty()) {

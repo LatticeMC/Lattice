@@ -5,11 +5,11 @@ Subject: [PATCH] Leaf 0165/0180: cache positions and optimize villager sensor
 
 Leaf 0165 source: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>
 
-Leaf 0165 patch: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0165-Cache-tile-entity-position.patch
+Leaf 0165 patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0165-Cache-tile-entity-position.patch
 
 Leaf 0180 source: Taiyou06 <kaandindar21@gmail.com>
 
-Leaf 0180 patch: https://github.com/Winds-Studio/Leaf/blob/b7106326a4af7d39871b0b2710b2c38762b1cc4c/leaf-server/minecraft-patches/features/0180-Optimize-baby-villager-sensor.patch
+Leaf 0180 patch: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0180-Optimize-baby-villager-sensor.patch
 
 Leaf LICENSE: MIT. Lattice independent adaptation; target filtering follows Lattice contract and checks each target type before LOS.
 
