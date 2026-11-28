@@ -27,8 +27,16 @@ class LeafVarNumberWriteParityTestSuite {
 
     @Test
     void varLongMatchesReferenceAcrossBackendsOrdersAndBoundaries() {
-        long[] boundaries = {0L, 1L, 127L, 128L, 16_383L, 16_384L, (1L << 21) - 1, 1L << 21, (1L << 28) - 1, 1L << 28, Long.MAX_VALUE, -1L, Long.MIN_VALUE};
-        for (long value : boundaries) {
+        for (long value : new long[]{0L, 1L}) {
+            assertVarLongMatchesReference(value);
+        }
+        for (int bits = 7; bits <= 56; bits += 7) {
+            long boundary = 1L << bits;
+            for (long value : new long[]{boundary - 1, boundary, boundary + 1}) {
+                assertVarLongMatchesReference(value);
+            }
+        }
+        for (long value : new long[]{Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE + 1, -1L}) {
             assertVarLongMatchesReference(value);
         }
 
@@ -95,10 +103,10 @@ class LeafVarNumberWriteParityTestSuite {
     }
 
     private static void assertVarLongMatchesReference(long value) {
-        for (boolean direct : new boolean[]{false, true}) {
+        for (int backend = 0; backend < 3; backend++) {
             for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
-                ByteBuf expected = buffer(direct, order);
-                ByteBuf actual = buffer(direct, order);
+                ByteBuf expected = buffer(backend, order);
+                ByteBuf actual = buffer(backend, order);
                 try {
                     writeReference(expected, value);
                     assertSame(actual, VarLong.write(actual, value));
@@ -115,6 +123,16 @@ class LeafVarNumberWriteParityTestSuite {
 
     private static ByteBuf buffer(boolean direct, ByteOrder order) {
         return (direct ? Unpooled.directBuffer() : Unpooled.buffer()).order(order);
+    }
+
+    private static ByteBuf buffer(int backend, ByteOrder order) {
+        ByteBuf buffer = switch (backend) {
+            case 0 -> Unpooled.buffer();
+            case 1 -> Unpooled.directBuffer();
+            case 2 -> Unpooled.compositeBuffer().addComponents(true, Unpooled.buffer(4), Unpooled.buffer(16)).clear();
+            default -> throw new IllegalArgumentException("Unknown backend: " + backend);
+        };
+        return buffer.order(order);
     }
 
     private static void writeReference(ByteBuf buffer, int value) {

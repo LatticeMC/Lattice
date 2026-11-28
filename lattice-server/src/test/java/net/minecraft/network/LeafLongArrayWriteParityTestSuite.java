@@ -4,11 +4,13 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
@@ -52,35 +54,31 @@ class LeafLongArrayWriteParityTestSuite {
 
     @Test
     void fixedSizeWriteUsesTemporaryBufferWhenSourceHasNoArrayOrNioView() {
-        ByteBuf source = mock(ByteBuf.class);
-        when(source.maxWritableBytes()).thenReturn(VALUES.length * Long.BYTES);
-        when(source.writerIndex()).thenReturn(3);
-        when(source.hasArray()).thenReturn(false);
-        when(source.nioBufferCount()).thenReturn(0);
-        when(source.order()).thenReturn(ByteOrder.BIG_ENDIAN);
+        byte[] prefix = {0x45, 0x23, 0x11};
+        for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+            ByteBuf backing = Unpooled.buffer().order(order);
+            ByteBuf expected = Unpooled.buffer().order(order);
+            try {
+                backing.writeBytes(prefix);
+                expected.writeBytes(prefix);
+                ByteBuf source = mock(ByteBuf.class, delegatesTo(backing));
+                doReturn(false).when(source).hasArray();
+                doReturn(0).when(source).nioBufferCount();
 
-        byte[][] written = new byte[1][];
-        when(source.writeBytes(any(ByteBuffer.class))).thenAnswer(invocation -> {
-            ByteBuffer buffer = invocation.getArgument(0, ByteBuffer.class);
-            byte[] bytes = new byte[buffer.remaining()];
-            buffer.get(bytes);
-            written[0] = bytes;
-            return source;
-        });
+                FriendlyByteBuf actual = new FriendlyByteBuf(source);
+                writeFixedSizeLongArrayReference(expected, VALUES);
+                assertSame(actual, actual.writeFixedSizeLongArray(VALUES));
 
-        new FriendlyByteBuf(source).writeFixedSizeLongArray(VALUES);
-
-        ByteBuf expected = Unpooled.buffer();
-        try {
-            writeFixedSizeLongArrayReference(expected, VALUES);
-            assertArrayEquals(ByteBufUtil.getBytes(expected), written[0]);
-        } finally {
-            expected.release();
+                assertEquals(expected.writerIndex(), backing.writerIndex());
+                assertArrayEquals(ByteBufUtil.getBytes(expected), ByteBufUtil.getBytes(backing));
+                verify(source).ensureWritable(VALUES.length * Long.BYTES);
+                verify(source).writeBytes(any(ByteBuffer.class));
+                verify(source, never()).writeLong(anyLong());
+            } finally {
+                expected.release();
+                backing.release();
+            }
         }
-
-        verify(source).ensureWritable(VALUES.length * Long.BYTES);
-        verify(source).writeBytes(any(ByteBuffer.class));
-        verify(source, never()).writeLong(org.mockito.ArgumentMatchers.anyLong());
     }
 
     private static void assertLongArrayMatchesReference(boolean direct, ByteOrder order) {
