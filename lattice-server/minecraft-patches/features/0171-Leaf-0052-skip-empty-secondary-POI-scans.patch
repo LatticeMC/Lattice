@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martijn Muijsers <martijnmuijsers@live.nl>
+Date: Sun, 25 Dec 2022 10:47:29 +0100
+Subject: [PATCH] Leaf 0052: skip empty secondary POI scans
+
+License: LGPL-3.0-only (https://www.gnu.org/licenses/lgpl-3.0.html)
+Gale - https://galemc.org
+
+This patch is based on the following mixin:
+"net/caffeinemc/mods/lithium/mixin/ai/sensor/secondary_poi/SecondaryPoiSensorMixin.java"
+By: 2No2Name <2No2Name@web.de>
+As part of: Lithium (https://github.com/CaffeineMC/lithium)
+Licensed under: LGPL-3.0-only (https://www.gnu.org/licenses/lgpl-3.0.html)
+
+// SYNC SOURCE START
+rev: 01597fb879b7a6d17c2420ec4e25a98df3bc8e7b
+branch: develop
+repo: https://github.com/CaffeineMC/lithium.git
+track:
+- "common/src/main/java/net/caffeinemc/mods/lithium/mixin/ai/sensor/secondary_poi/SecondaryPoiSensorMixin.java"
+// SYNC SOURCE END
+
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0052-Skip-secondary-POI-sensor-if-absent.patch
+
+Villagers whose professions have no secondary POIs clear stale memory without
+performing the 405-position block scan. Preserve Purpur's disabled-cleric
+short-circuit and the scan order when POIs remain enabled.
+
+diff --git a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+index f091e35ce1dd9df033dcb2a88f004376f8f8c285..4879268e31afec490b2bfd1c47fd647f965398ba 100644
+--- a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+@@ -24,7 +24,10 @@ public class SecondaryPoiSensor extends Sensor<Villager> {
+     protected void doTick(ServerLevel level, Villager entity) {
+         // Purpur start - Option for Villager Clerics to farm Nether Wart - make sure clerics don't wander to soul sand when the option is off
+         Brain<?> brain = entity.getBrain();
+-        if (!level.purpurConfig.villagerClericsFarmWarts && entity.getVillagerData().profession().is(net.minecraft.world.entity.npc.villager.VillagerProfession.CLERIC)) {
++        // Gale start - Lithium - skip secondary POI sensor if absent
++        var secondaryPoi = entity.getVillagerData().profession().value().secondaryPoi();
++        if (secondaryPoi.isEmpty() || (!level.purpurConfig.villagerClericsFarmWarts && entity.getVillagerData().profession().is(net.minecraft.world.entity.npc.villager.VillagerProfession.CLERIC))) {
++            // Gale end - Lithium - skip secondary POI sensor if absent
+             brain.eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);
+             return;
+         }
+@@ -38,7 +41,7 @@ public class SecondaryPoiSensor extends Sensor<Villager> {
+             for (int i2 = -2; i2 <= 2; i2++) {
+                 for (int i3 = -4; i3 <= 4; i3++) {
+                     BlockPos blockPos1 = blockPos.offset(i1, i2, i3);
+-                    if (entity.getVillagerData().profession().value().secondaryPoi().contains(level.getBlockState(blockPos1).getBlock())) {
++                    if (secondaryPoi.contains(level.getBlockState(blockPos1).getBlock())) { // Gale - Lithium - skip secondary POI sensor if absent
+                         list.add(GlobalPos.of(resourceKey, blockPos1));
+                     }
+                 }
