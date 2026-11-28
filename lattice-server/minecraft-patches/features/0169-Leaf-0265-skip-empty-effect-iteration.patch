@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hayanesuru <hayanesuru@outlook.jp>
+Date: Sat, 30 Aug 2025 20:30:37 +0900
+Subject: [PATCH] Leaf 0265: skip empty effect iteration
+
+
+Adapted for Lattice; deferred operations remain outside the guard.
+License: MIT (Leaf default patch license).
+Source: https://github.com/Winds-Studio/Leaf/blob/fcbabf5412325fdf54c8ded71f3117b4b930bbbc/leaf-server/minecraft-patches/features/0265-optimize-tickEffects.patch
+
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index cb4d56b..7e93f6c 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -958,6 +958,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+
+     protected void tickEffects() {
+         if (this.level() instanceof ServerLevel serverLevel) {
++            if (!this.activeEffects.isEmpty()) { // Lattice - Leaf: avoid the empty effect iterator
+             Iterator<Holder<MobEffect>> iterator = this.activeEffects.keySet().iterator();
+
+             this.isTickingEffects = true; // CraftBukkit
+@@ -982,6 +983,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+
+             // CraftBukkit start
++            } // Lattice - Leaf: deferred effect updates must still run for an empty map
+             this.isTickingEffects = false;
+             for (ProcessableEffect effect : this.effectsToProcess) {
+                 if (effect.effect != null) {
