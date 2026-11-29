@@ -1,0 +1,91 @@
+import java.util.jar.JarFile
+
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    def standardTest = server.tasks.named('test', Test).get()
+    def baselineValue = server.findProperty('leavesBench.baselineJar')
+    def baseline = baselineValue == null ? null : gradle.rootProject.file(baselineValue)
+    def runtimeClasspath = baseline == null ? server.sourceSets.test.runtimeClasspath :
+        server.files(baseline) + server.sourceSets.test.runtimeClasspath
+
+    def checkBaseline = {
+        if (baseline != null) {
+            if (!baseline.isFile()) {
+                throw new GradleException("Baseline jar is missing: ${baseline}")
+            }
+            new JarFile(baseline).withCloseable { jar ->
+                [
+                    'net/minecraft/world/entity/ai/attributes/AttributeMap.class',
+                    'net/minecraft/world/level/LocalMobCapCalculator$MobCounts.class',
+                    'net/minecraft/world/level/EntityBasedExplosionDamageCalculator.class',
+                    'net/minecraft/util/ClassInstanceMultiMap.class',
+                    'net/minecraft/world/phys/shapes/CubePointRange.class'
+                ].each { name ->
+                    if (jar.getJarEntry(name) == null) {
+                        throw new GradleException("Baseline class is missing: ${name}")
+                    }
+                }
+            }
+        }
+    }
+
+    server.tasks.register('leavesPortingBenchmark', JavaExec) {
+        group = 'verification'
+        description = 'Measure production Leaves porting candidates in one isolated JVM'
+        dependsOn server.tasks.named('testClasses')
+        classpath = runtimeClasspath
+        mainClass = 'net.minecraft.world.level.LeavesPortingBenchmark'
+        javaLauncher = standardTest.javaLauncher
+        workingDir = temporaryDir
+        jvmArgs '-Xms512m', '-Xmx512m', '--enable-preview', '--enable-native-access=ALL-UNNAMED'
+        ['case', 'warmup', 'samples', 'rounds'].each { name ->
+            def value = server.findProperty("leavesBench.${name}")
+            if (value != null) {
+                systemProperty "leavesBench.${name}", value
+            }
+        }
+        if (baseline != null) {
+            systemProperty 'leavesBench.baselineJar', baseline.absolutePath
+        }
+        def outputValue = server.findProperty('leavesBench.output')
+        if (outputValue != null) {
+            systemProperty 'leavesBench.output', gradle.rootProject.file(outputValue).absolutePath
+        }
+        doFirst {
+            checkBaseline()
+            workingDir.mkdirs()
+        }
+    }
+
+    server.tasks.register('leavesPortingParity', Test) {
+        group = 'verification'
+        description = 'Run only Leaves porting parity suites'
+        dependsOn server.tasks.named('testClasses')
+        testClassesDirs = standardTest.testClassesDirs
+        classpath = standardTest.classpath
+        javaLauncher = standardTest.javaLauncher
+        // 保留标准 test 的 Mockito agent、preview、native access 和其他运行配置。
+        setJvmArgs(standardTest.jvmArgs)
+        jvmArgumentProviders.addAll(standardTest.jvmArgumentProviders)
+        systemProperties standardTest.systemProperties
+        environment standardTest.environment
+        minHeapSize = standardTest.minHeapSize
+        maxHeapSize = standardTest.maxHeapSize
+        workingDir = temporaryDir
+        forkEvery = standardTest.forkEvery
+        setIncludes(['**/Leaves*ParityTestSuite.class'])
+        useJUnitPlatform {
+            excludeTags 'Slow'
+        }
+    }
+
+    server.tasks.register('leavesPortingClasspath') {
+        group = 'verification'
+        description = 'Print the classpath for external alternating baseline/candidate JVM runs'
+        dependsOn server.tasks.named('testClasses')
+        doLast {
+            checkBaseline()
+            println "LEAVES_BENCH_CLASSPATH=${runtimeClasspath.asPath}"
+        }
+    }
+}

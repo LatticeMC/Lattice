@@ -1,0 +1,68 @@
+import java.util.jar.JarFile
+
+// 独立入口，不改变标准 test 或其他 Leaves 基准任务。
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    def standardTest = server.tasks.named('test', Test).get()
+    def baselineValue = server.findProperty('leavesEquipBench.baselineJar')
+    def baseline = baselineValue == null ? null : gradle.rootProject.file(baselineValue)
+    def runtimeClasspath = baseline == null ? server.sourceSets.test.runtimeClasspath :
+        server.files(baseline) + server.sourceSets.test.runtimeClasspath
+    def checkBaseline = {
+        if (baseline != null) {
+            if (!baseline.isFile()) {
+                throw new GradleException("Baseline jar is missing: ${baseline}")
+            }
+            new JarFile(baseline).withCloseable { jar ->
+                [
+                    'net/minecraft/world/entity/LivingEntity.class',
+                    'net/minecraft/world/entity/EntityEquipment.class',
+                    'net/minecraft/world/item/ItemStack.class',
+                    'net/minecraft/core/component/PatchedDataComponentMap.class'
+                ].each { name ->
+                    if (jar.getJarEntry(name) == null) {
+                        throw new GradleException("Baseline class is missing: ${name}")
+                    }
+                }
+            }
+        }
+    }
+
+    server.tasks.register('leavesEquipmentTrackingBenchmark', JavaExec) {
+        group = 'verification'
+        description = 'Measure real equipment scans, mutation frequencies and global tracking costs'
+        dependsOn server.tasks.named('testClasses')
+        classpath = runtimeClasspath
+        mainClass = 'net.minecraft.world.entity.LeavesEquipmentTrackingBenchmark'
+        javaLauncher = standardTest.javaLauncher
+        workingDir = temporaryDir
+        jvmArgs '-Xms512m', '-Xmx512m', '--enable-preview', '--enable-native-access=ALL-UNNAMED'
+        ['case', 'warmup', 'samples', 'rounds'].each { name ->
+            def value = server.findProperty("leavesEquipBench.${name}")
+            if (value != null) {
+                systemProperty "leavesEquipBench.${name}", value
+            }
+        }
+        if (baseline != null) {
+            systemProperty 'leavesEquipBench.baselineJar', baseline.absolutePath
+        }
+        def outputValue = server.findProperty('leavesEquipBench.output')
+        if (outputValue != null) {
+            systemProperty 'leavesEquipBench.output', gradle.rootProject.file(outputValue).absolutePath
+        }
+        doFirst {
+            checkBaseline()
+            workingDir.mkdirs()
+        }
+    }
+
+    server.tasks.register('leavesEquipmentTrackingClasspath') {
+        group = 'verification'
+        description = 'Print the classpath for isolated baseline/candidate equipment benchmark JVMs'
+        dependsOn server.tasks.named('testClasses')
+        doLast {
+            checkBaseline()
+            println "LEAVES_BENCH_CLASSPATH=${runtimeClasspath.asPath}"
+        }
+    }
+}

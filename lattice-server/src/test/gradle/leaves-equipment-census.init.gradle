@@ -1,0 +1,39 @@
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    def helper = server.tasks.register('leavesEquipmentCensusHelperJar', Jar) {
+        dependsOn server.tasks.named('testClasses')
+        archiveBaseName = 'leaves-equipment-census-helper'
+        archiveVersion = ''
+        destinationDirectory = server.layout.buildDirectory.dir('equipment-census')
+        from(server.sourceSets.test.output) {
+            include 'com/latticemc/lattice/benchmark/equipment/LeavesEquipmentCensusCollector*.class'
+        }
+    }
+    // agent 只含测试 helper 与现有 ASM 依赖，不打包 MC、Bukkit 或生产 classes。
+    server.tasks.register('leavesEquipmentCensusAgentJar', Jar) {
+        group = 'verification'
+        description = 'Build the test-only exact equipment method census javaagent (does not start a server)'
+        dependsOn helper
+        archiveBaseName = 'leaves-equipment-census-agent'
+        archiveVersion = ''
+        destinationDirectory = server.layout.buildDirectory.dir('equipment-census')
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+        from(server.sourceSets.test.output) {
+            include 'com/latticemc/lattice/benchmark/equipment/LeavesEquipmentCensusAgent*.class'
+        }
+        from({
+            server.configurations.testRuntimeClasspath.findAll { it.name.startsWith('asm-') && it.name.endsWith('.jar') }
+                .collect { server.zipTree(it) }
+        }) {
+            include 'org/objectweb/asm/**'
+        }
+        manifest {
+            attributes('Premain-Class': 'com.latticemc.lattice.benchmark.equipment.LeavesEquipmentCensusAgent',
+                'Can-Redefine-Classes': 'false', 'Can-Retransform-Classes': 'false')
+        }
+        doLast {
+            println "LEAVES_EQUIPMENT_CENSUS_AGENT=${archiveFile.get().asFile.absolutePath}"
+            println "LEAVES_EQUIPMENT_CENSUS_HELPER=${helper.get().archiveFile.get().asFile.absolutePath}"
+        }
+    }
+}

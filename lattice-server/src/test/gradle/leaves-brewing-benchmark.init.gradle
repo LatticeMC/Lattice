@@ -1,0 +1,57 @@
+import java.util.jar.JarFile
+
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    def standardTest = server.tasks.named('test', Test).get()
+    def baselineValue = server.findProperty('leavesBrewingBench.baselineJar')
+    def baseline = baselineValue == null ? null : gradle.rootProject.file(baselineValue)
+    def runtimeClasspath = baseline == null ? server.sourceSets.test.runtimeClasspath :
+        server.files(baseline) + server.sourceSets.test.runtimeClasspath
+
+    def checkBaseline = {
+        if (baseline != null) {
+            if (!baseline.isFile()) {
+                throw new GradleException("Baseline jar is missing: ${baseline}")
+            }
+            new JarFile(baseline).withCloseable { jar ->
+                if (jar.getJarEntry('net/minecraft/world/level/block/entity/BrewingStandBlockEntity.class') == null) {
+                    throw new GradleException('Baseline jar lacks BrewingStandBlockEntity')
+                }
+            }
+        }
+    }
+
+    server.tasks.register('leavesBrewingBenchmark', JavaExec) {
+        group = 'verification'
+        description = 'Measure the production brewing tick in an isolated JVM'
+        dependsOn server.tasks.named('testClasses')
+        classpath = runtimeClasspath
+        mainClass = 'net.minecraft.world.level.block.entity.LeavesBrewingIdleBenchmark'
+        javaLauncher = standardTest.javaLauncher
+        workingDir = temporaryDir
+        jvmArgs '-Xms512m', '-Xmx512m', '--enable-preview', '--enable-native-access=ALL-UNNAMED'
+        ['case', 'warmup', 'samples', 'rounds', 'output'].each { name ->
+            def value = server.findProperty("leavesBrewingBench.${name}")
+            if (value != null) {
+                systemProperty "leavesBrewingBench.${name}", value
+            }
+        }
+        if (baseline != null) {
+            systemProperty 'leavesBrewingBench.baselineJar', baseline.absolutePath
+        }
+        doFirst {
+            checkBaseline()
+            workingDir.mkdirs()
+        }
+    }
+
+    server.tasks.register('leavesBrewingClasspath') {
+        group = 'verification'
+        description = 'Print the classpath for alternating baseline/candidate JVMs'
+        dependsOn server.tasks.named('testClasses')
+        doLast {
+            checkBaseline()
+            println "LEAVES_BENCH_CLASSPATH=${runtimeClasspath.asPath}"
+        }
+    }
+}
