@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Tue, 18 Jul 2023 14:54:36 +0800
+Subject: [PATCH] Leaves: store local mob cap counts in an array
+
+Adapted from Leaves 0059-Store-mob-counts-in-an-array.patch.
+Original author: violetc <58360096+s-yh-china@users.noreply.github.com>.
+This patch is Powered by Gale (https://github.com/GaleMC/Gale).
+License: GPL-3.0 (Leaves default; author is not listed as an MIT contributor).
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0059-Store-mob-counts-in-an-array.patch
+
+Replace the map rather than retaining two stores. Keep int overflow, MISC
+caps and accepted null additions; canSpawn(null) still fails with NPE.
+
+---
+diff --git a/net/minecraft/world/level/LocalMobCapCalculator.java b/net/minecraft/world/level/LocalMobCapCalculator.java
+index 9641219c190261dea0db5f95f040a705ba0a3ff9..9957c6101ae67f528fb51ad96eb20536bb362ed0 100644
+--- a/net/minecraft/world/level/LocalMobCapCalculator.java
++++ b/net/minecraft/world/level/LocalMobCapCalculator.java
+@@ -3,8 +3,6 @@
+ import com.google.common.collect.Maps;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import net.minecraft.server.level.ChunkMap;
+@@ -42,14 +40,21 @@
+     }
+ 
+     static class MobCounts {
+-        private final Object2IntMap<MobCategory> counts = new Object2IntOpenHashMap<>(MobCategory.values().length);
++        private final int[] counts = new int[MobCategory.values().length]; // Lattice - Leaves
++        private int nullCount; // Lattice - preserve the former map's null-key additions
+ 
+         public void add(MobCategory category) {
+-            this.counts.computeInt(category, (key, value) -> value == null ? 1 : value + 1);
++            // Lattice start - Leaves: keep enum counts in a single ordinal-indexed array
++            if (category == null) {
++                this.nullCount++;
++                return;
++            }
++            this.counts[category.ordinal()]++;
++            // Lattice end - Leaves
+         }
+ 
+         public boolean canSpawn(MobCategory category) {
+-            return this.counts.getOrDefault(category, 0) < category.getMaxInstancesPerChunk();
++            return this.counts[category.ordinal()] < category.getMaxInstancesPerChunk();
+         }
+     }
+ }

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Wed, 17 Aug 2022 10:48:18 +0800
+Subject: [PATCH] Leaves: inline attribute instance cache lookup
+
+Adapted from Leaves 0020-Reduce-entity-allocations.patch.
+Original author: violetc <58360096+s-yh-china@users.noreply.github.com>.
+This patch is Powered by Pufferfish (https://github.com/pufferfish-gg/Pufferfish).
+License: GPL-3.0 (Leaves default; author is not listed as an MIT contributor).
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0020-Reduce-entity-allocations.patch
+
+Inline the existing Map.computeIfAbsent algorithm: look up the cached
+instance once, create only on a miss, and insert only a non-null result.
+Keep callback, null, exception and reentrant behavior while avoiding the
+capturing factory lambda without adding a per-map field.
+
+---
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 4df871d24a47ee73014437bba52f5e533ab42841..79c5d34c65cb9858ff00d354a07aab7dd731ed2a 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -57,7 +57,16 @@
+     }
+ 
+     public @Nullable AttributeInstance getInstance(Holder<Attribute> attribute) {
+-        return this.attributes.computeIfAbsent(attribute, holder -> this.supplier.createInstance(this::onAttributeModified, (Holder<Attribute>)holder));
++        // Lattice start - Leaves: inline the default Map.computeIfAbsent algorithm
++        AttributeInstance instance = this.attributes.get(attribute);
++        if (instance == null) {
++            instance = this.supplier.createInstance(this::onAttributeModified, attribute);
++            if (instance != null) {
++                this.attributes.put(attribute, instance);
++            }
++        }
++        return instance;
++        // Lattice end - Leaves
+     }
+ 
+     public boolean hasAttribute(Holder<Attribute> attribute) {

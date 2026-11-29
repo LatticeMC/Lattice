@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Tue, 27 Jun 2023 13:22:34 +0800
+Subject: [PATCH] Leaves: trim repeated dragon portal search
+
+Adapt the partial-search idea from Leaves 0048 and its BlockPatternHelper,
+originally powered by Carpet-AMS-Addition. Keep all state local to one scan.
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0048-Optimized-dragon-respawn.patch
+Helper: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/src/main/java/org/leavesmc/leaves/util/BlockPatternHelper.java
+
+After a complete failed search, descending one block adds only the bottom
+anchor plane. The portal's fixed bedrock predicates do not mutate the world.
+Retain anchor/direction order, origin, minY and the full chunk scan; do not
+retain a portal position or a failed search result across calls.
+Leave the original two-argument full search unchanged. The overload delegates
+full searches to it and handles only the new bottom-plane search separately.
+
+diff --git a/net/minecraft/world/level/block/state/pattern/BlockPattern.java b/net/minecraft/world/level/block/state/pattern/BlockPattern.java
+--- a/net/minecraft/world/level/block/state/pattern/BlockPattern.java
++++ b/net/minecraft/world/level/block/state/pattern/BlockPattern.java
+@@ -91,6 +91,32 @@ public class BlockPattern {
+         return null;
+     }
+ 
++    // Lattice start - Leaves: restrict anchors after a complete, unchanged-world search one block above
++    // Callers must establish that all omitted anchor planes have already failed with unchanged predicates/state.
++    public BlockPattern.@Nullable BlockPatternMatch find(LevelReader level, BlockPos pos, boolean onlyAtOriginY) {
++        if (!onlyAtOriginY) {
++            return this.find(level, pos);
++        }
++        LoadingCache<BlockPos, BlockInWorld> loadingCache = createLevelCache(level, false);
++        int max = Math.max(Math.max(this.width, this.height), this.depth);
++
++        for (BlockPos blockPos : BlockPos.betweenClosed(pos, pos.offset(max - 1, 0, max - 1))) {
++            for (Direction direction : Direction.values()) {
++                for (Direction direction1 : Direction.values()) {
++                    if (direction1 != direction && direction1 != direction.getOpposite()) {
++                        BlockPattern.BlockPatternMatch blockPatternMatch = this.matches(blockPos, direction, direction1, loadingCache);
++                        if (blockPatternMatch != null) {
++                            return blockPatternMatch;
++                        }
++                    }
++                }
++            }
++        }
++
++        return null;
++    }
++    // Lattice end - Leaves: restrict anchors after a complete, unchanged-world search one block above
++
+     public static LoadingCache<BlockPos, BlockInWorld> createLevelCache(LevelReader level, boolean forceLoad) {
+         return CacheBuilder.newBuilder().build(new BlockPattern.BlockCacheLoader(level, forceLoad));
+     }
+diff --git a/net/minecraft/world/level/dimension/end/EndDragonFight.java b/net/minecraft/world/level/dimension/end/EndDragonFight.java
+--- a/net/minecraft/world/level/dimension/end/EndDragonFight.java
++++ b/net/minecraft/world/level/dimension/end/EndDragonFight.java
+@@ -297,7 +297,11 @@ public class EndDragonFight {
+         int i1 = this.level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, location).getY();
+ 
+         for (int i2 = i1; i2 >= this.level.getMinY(); i2--) {
+-            BlockPattern.BlockPatternMatch blockPatternMatch1 = this.exitPortalPattern.find(this.level, new BlockPos(location.getX(), i2, location.getZ()));
++            // Lattice start - Leaves: previous failed Y scan already covered all overlapping anchor planes
++            BlockPattern.BlockPatternMatch blockPatternMatch1 = i2 == i1
++                ? this.exitPortalPattern.find(this.level, new BlockPos(location.getX(), i2, location.getZ()))
++                : this.exitPortalPattern.find(this.level, new BlockPos(location.getX(), i2, location.getZ()), true);
++            // Lattice end - Leaves: previous failed Y scan already covered all overlapping anchor planes
+             if (blockPatternMatch1 != null) {
+                 if (this.portalLocation == null) {
+                     this.portalLocation = blockPatternMatch1.getBlock(3, 3, 3).getPos();

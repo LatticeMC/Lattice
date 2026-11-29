@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 29 Nov 2026 12:00:00 +0800
+Subject: [PATCH] Leaves: encode brewing bottle-state snapshots as three bits
+
+Safely extracted from the idle-brewing motivation of Leaves 0131, rather than
+porting its sleeping ticker, inventory caches, or movement subscriptions.
+The current Purpur ticker guards, fuel events, brewing events, recipe/tag
+queries, public timer mutations, and bottle-state updates keep their original
+order. The private three-bit snapshot avoids per-tick array allocation; its
+unknown initial value still synchronizes an initially empty stand.
+
+Leaves source: MC_XiaoHei <xor7xiaohei@gmail.com>.
+Lithium source: 2No2Name <2No2Name@web.de>.
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0131-Lithium-Sleeping-Block-Entity.patch
+Lithium: https://github.com/CaffeineMC/lithium
+License notice: upstream Lithium material is LGPL-3.0-or-later,
+https://www.gnu.org/licenses/lgpl-3.0.html . This adaptation retains that notice.
+No sleeping ticker or Lithium support class is introduced by this patch.
+
+---
+diff --git a/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java b/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+index 74577d6..fccc16f 100644
+--- a/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+@@ -1,6 +1,5 @@
+ package net.minecraft.world.level.block.entity;
+ 
+-import java.util.Arrays;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.core.NonNullList;
+@@ -42,7 +41,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+     private NonNullList<ItemStack> items = NonNullList.withSize(5, ItemStack.EMPTY);
+     public int brewTime;
+     public int recipeBrewTime = 400; // Paper - Add recipeBrewTime
+-    private boolean[] lastPotionCount;
++    private int lastPotionCount = -1; // Lattice - Leaves: allocation-free bottle snapshot
+     private Item ingredient;
+     public int fuel;
+     protected final ContainerData dataAccess = new ContainerData() {
+@@ -185,8 +184,8 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             setChanged(level, pos, state);
+         }
+ 
+-        boolean[] potionBits = blockEntity.getPotionBits();
+-        if (!Arrays.equals(potionBits, blockEntity.lastPotionCount)) {
++        int potionBits = blockEntity.getPotionBits();
++        if (potionBits != blockEntity.lastPotionCount) {
+             blockEntity.lastPotionCount = potionBits;
+             BlockState blockState = state;
+             if (!(state.getBlock() instanceof BrewingStandBlock)) {
+@@ -194,19 +193,19 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             }
+ 
+             for (int i = 0; i < BrewingStandBlock.HAS_BOTTLE.length; i++) {
+-                blockState = blockState.setValue(BrewingStandBlock.HAS_BOTTLE[i], potionBits[i]);
++                blockState = blockState.setValue(BrewingStandBlock.HAS_BOTTLE[i], (potionBits & (1 << i)) != 0);
+             }
+ 
+             level.setBlock(pos, blockState, Block.UPDATE_CLIENTS);
+         }
+     }
+ 
+-    private boolean[] getPotionBits() {
+-        boolean[] flags = new boolean[3];
++    private int getPotionBits() {
++        int flags = 0;
+ 
+         for (int i = 0; i < 3; i++) {
+             if (!this.items.get(i).isEmpty()) {
+-                flags[i] = true;
++                flags |= 1 << i;
+             }
+         }
+ 

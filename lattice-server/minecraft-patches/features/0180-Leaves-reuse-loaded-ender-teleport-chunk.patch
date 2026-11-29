@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Sun, 21 Aug 2022 08:29:15 +0800
+Subject: [PATCH] Leaves: reuse loaded enderman teleport chunk
+
+Based on Leaves 0023, originally powered by Pufferfish.
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0023-Reduce-chunk-loading-lookups.patch
+
+Only reuse an already loaded chunk for a valid starting position when tree
+capture is disabled. Preserve the original world lookup and loading path for
+all other cases, including positions above or below the build height.
+Keep the unchanged fallback loop in a separate helper to reduce the teleport
+method's branch and loop footprint without caching world lookups across loads.
+
+diff --git a/net/minecraft/world/entity/monster/EnderMan.java b/net/minecraft/world/entity/monster/EnderMan.java
+--- a/net/minecraft/world/entity/monster/EnderMan.java
++++ b/net/minecraft/world/entity/monster/EnderMan.java
+@@ -334,11 +334,31 @@ public class EnderMan extends Monster implements NeutralMob {
++    private BlockState lattice$findTeleportSupportUsingWorld(BlockPos.MutableBlockPos mutableBlockPos) {
++        // Keep resolving this.level(): a synchronous chunk-load callback may transfer the entity.
++        while (mutableBlockPos.getY() > this.level().getMinY() && !this.level().getBlockState(mutableBlockPos).blocksMotion()) {
++            mutableBlockPos.move(Direction.DOWN);
++        }
++        return this.level().getBlockState(mutableBlockPos);
++    }
++
+     private boolean teleport(double x, double y, double z) {
+         BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos(x, y, z);
+ 
+-        while (mutableBlockPos.getY() > this.level().getMinY() && !this.level().getBlockState(mutableBlockPos).blocksMotion()) {
+-            mutableBlockPos.move(Direction.DOWN);
++        // Lattice start - Leaves: reuse an already loaded column without changing loading semantics
++        Level level = this.level();
++        net.minecraft.world.level.chunk.LevelChunk chunk = !level.captureTreeGeneration && level.isInValidBounds(mutableBlockPos)
++            ? level.getChunkIfLoaded(mutableBlockPos) : null;
++        BlockState blockState;
++        if (chunk != null) {
++            // A valid starting height only descends as far as minY, so every read stays in bounds.
++            while (mutableBlockPos.getY() > level.getMinY()
++                && !chunk.getBlockState(mutableBlockPos.getX(), mutableBlockPos.getY(), mutableBlockPos.getZ()).blocksMotion()) {
++                mutableBlockPos.move(Direction.DOWN);
++            }
++            blockState = chunk.getBlockState(mutableBlockPos.getX(), mutableBlockPos.getY(), mutableBlockPos.getZ());
++        } else {
++            blockState = this.lattice$findTeleportSupportUsingWorld(mutableBlockPos);
+         }
++        // Lattice end - Leaves: reuse an already loaded column without changing loading semantics
+ 
+-        BlockState blockState = this.level().getBlockState(mutableBlockPos);
+         boolean flag = blockState.blocksMotion();
+         boolean isWater = blockState.getFluidState().is(FluidTags.WATER);
+         if (flag && !isWater) {

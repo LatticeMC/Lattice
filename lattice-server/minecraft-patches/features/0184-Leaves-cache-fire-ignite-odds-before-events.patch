@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Wed, 5 Jul 2023 17:42:24 +0800
+Subject: [PATCH] Leaves: cache fire ignite odds before events
+
+Adapt Leaves 0052 without mutable position keys or reuse across event callbacks.
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0052-Cache-ignite-odds.patch
+
+After all six burn checks, cache neighbor odds only in dry weather while the
+complete local footprint is loaded and tree capture is disabled. Permanently stop caching
+before the first ignite callback, including cancelled events. Preserve target
+checks, direction order, random calls and the original fallback path.
+Leave the original two-argument odds scan unchanged. A nullable-cache overload
+dispatches once to it; only the non-null path executes the cache-aware loop.
+
+diff --git a/net/minecraft/world/level/block/FireBlock.java b/net/minecraft/world/level/block/FireBlock.java
+--- a/net/minecraft/world/level/block/FireBlock.java
++++ b/net/minecraft/world/level/block/FireBlock.java
+@@ -202,6 +202,7 @@ public class FireBlock extends BaseFireBlock {
+                 this.checkBurnOut(level, pos.south(), 300 + i, random, ageValue, pos);
+                 // CraftBukkit end - add source blockPos to burn calls
+                 BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
++                IgniteOddsCache igniteCache = IgniteOddsCache.createIfLoaded(level, pos); // Lattice - Leaves: cache only before events
+ 
+                 for (int i1 = -1; i1 <= 1; i1++) {
+                     for (int i2 = -1; i2 <= 1; i2++) {
+@@ -213,7 +214,7 @@ public class FireBlock extends BaseFireBlock {
+                                 }
+ 
+                                 mutableBlockPos.setWithOffset(pos, i1, i3, i2);
+-                                int igniteOdds = this.getIgniteOdds(level, mutableBlockPos);
++                                int igniteOdds = this.getIgniteOdds(level, mutableBlockPos, igniteCache); // Lattice - Leaves
+                                 if (igniteOdds > 0) {
+                                     int i5 = (igniteOdds + 40 + level.getDifficulty().getId() * 7) / (ageValue + 30);
+                                     if (value) {
+@@ -224,6 +225,7 @@ public class FireBlock extends BaseFireBlock {
+                                         int min1 = Math.min(15, ageValue + random.nextInt(5) / 4);
+                                         // CraftBukkit start - Call to stop spread of fire
+                                         if (!level.getBlockState(mutableBlockPos).is(Blocks.FIRE)) {
++                                            igniteCache = null; // Lattice - callbacks may mutate any block/odds or unload chunks, even when cancelled
+                                             if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, mutableBlockPos, pos).isCancelled()) {
+                                                 continue;
+                                             }
+@@ -331,5 +333,70 @@ public class FireBlock extends BaseFireBlock {
+     }
+ 
++    // Lattice start - Leaves: local neighbor cache with no lifetime beyond the first event
++    private int getIgniteOdds(LevelReader level, BlockPos pos, @org.jspecify.annotations.Nullable IgniteOddsCache cache) {
++        if (cache == null) {
++            return this.getIgniteOdds(level, pos);
++        }
++        // Target emptiness is always read at its original point in the scan.
++        if (!level.isEmptyBlock(pos)) {
++            return 0;
++        } else {
++            int i = 0;
++            for (Direction direction : Direction.values()) {
++                i = Math.max(cache.get(this, level, pos, direction), i);
++            }
++            return i;
++        }
++    }
++
++    private static final class IgniteOddsCache {
++        private final int sourceX;
++        private final int sourceY;
++        private final int sourceZ;
++        private int @org.jspecify.annotations.Nullable [] values;
++
++        private IgniteOddsCache(BlockPos source) {
++            this.sourceX = source.getX();
++            this.sourceY = source.getY();
++            this.sourceZ = source.getZ();
++        }
++
++        private static @org.jspecify.annotations.Nullable IgniteOddsCache createIfLoaded(ServerLevel level, BlockPos source) {
++            // Rain checks may sample an outlying biome and invoke a plugin BiomeProvider before ignition.
++            if (level.captureTreeGeneration || level.isRaining()) {
++                return null;
++            }
++            // Scan targets cover [-1,1] x [-1,4] x [-1,1]; their neighbors extend each bound by one.
++            for (int chunkX = (source.getX() - 2) >> 4; chunkX <= (source.getX() + 2) >> 4; chunkX++) {
++                for (int chunkZ = (source.getZ() - 2) >> 4; chunkZ <= (source.getZ() + 2) >> 4; chunkZ++) {
++                    if (level.getChunkIfLoaded(chunkX, chunkZ) == null) {
++                        return null;
++                    }
++                }
++            }
++            return new IgniteOddsCache(source);
++        }
++
++        private int get(FireBlock fire, LevelReader level, BlockPos target, Direction direction) {
++            if (this.values == null) {
++                this.values = new int[5 * 8 * 5];
++            }
++            int x = target.getX() - this.sourceX + direction.getStepX() + 2;
++            int y = target.getY() - this.sourceY + direction.getStepY() + 2;
++            int z = target.getZ() - this.sourceZ + direction.getStepZ() + 2;
++            int index = (x * 5 + z) * 8 + y;
++            int encoded = this.values[index];
++            if (encoded == 0) {
++                // The caller takes max with zero, so negative odds have the same contribution as zero.
++                int odds = Math.max(0, fire.getIgniteOdds(level.getBlockState(target.relative(direction))));
++                encoded = odds + 1; // MAX_VALUE wraps to MIN_VALUE; subtracting one restores it exactly.
++                this.values[index] = encoded;
++            }
++            return encoded - 1;
++        }
++    }
++    // Lattice end - Leaves: local neighbor cache with no lifetime beyond the first event
++
+     @Override
+     protected boolean canBurn(BlockState state) {
+         return this.getIgniteOdds(state) > 0;

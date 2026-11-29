@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: violetc <58360096+s-yh-china@users.noreply.github.com>
+Date: Thu, 20 Jul 2023 17:23:33 +0800
+Subject: [PATCH] Leaves: reduce class instance filter allocation
+
+Adapted from Leaves 0063. Keep the original type guard and exception order;
+only replace stream allocation when building a missing class cache.
+
+Original author: violetc <58360096+s-yh-china@users.noreply.github.com>.
+This patch is Powered by Gale(https://github.com/GaleMC/Gale).
+License: GPL-3.0 (Leaves inherited patch license).
+Source: https://github.com/LeavesMC/Leaves/blob/a8bb2728c548b4a3d5ab510f9888be7a06551bbc/leaves-server/minecraft-patches/features/0063-Avoid-Class-isAssignableFrom-call-in-ClassInstanceMu.patch
+
+---
+diff --git a/net/minecraft/util/ClassInstanceMultiMap.java b/net/minecraft/util/ClassInstanceMultiMap.java
+index 81b8bedff21dc77930e40457937b895b1c3d5401..8de7d112d1abdb08b00d18322b05c2f71c9dd556 100644
+--- a/net/minecraft/util/ClassInstanceMultiMap.java
++++ b/net/minecraft/util/ClassInstanceMultiMap.java
+@@ -58,10 +58,25 @@
+         if (!this.baseClass.isAssignableFrom(type)) {
+             throw new IllegalArgumentException("Don't know how to search for " + type);
+         } else {
+-            List<? extends T> list = this.byClass
+-                .computeIfAbsent(type, clazz -> this.allInstances.stream().filter(clazz::isInstance).collect(Util.toMutableList()));
++            // Lattice start - Leaves: reduce class filter allocation on cache misses
++            List<T> list = this.byClass.get(type);
++            if (list == null) {
++                list = this.createAllOfType(type);
++            }
+             return (Collection<S>)Collections.unmodifiableCollection(list);
+         }
++    }
++
++    private List<T> createAllOfType(Class<?> type) {
++        List<T> list = new java.util.ArrayList<>();
++        for (T value : this.allInstances) {
++            if (type.isInstance(value)) {
++                list.add(value);
++            }
++        }
++        this.byClass.put(type, list);
++        return list;
++        // Lattice end - Leaves: reduce class filter allocation on cache misses
+     }
+ 
+     @Override
