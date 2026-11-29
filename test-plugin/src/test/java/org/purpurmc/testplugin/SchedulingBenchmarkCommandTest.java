@@ -5,11 +5,15 @@ import static org.mockito.Mockito.*;
 
 import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 import com.destroystokyo.paper.event.server.ServerTickStartEvent;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ThreadMXBean;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.logging.Logger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.bukkit.command.CommandSender;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.Test;
@@ -28,6 +32,15 @@ class SchedulingBenchmarkCommandTest {
         when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
         AtomicLong nanos = new AtomicLong(1000);
         return new SchedulingBenchmarkCommand(plugin, cpu, () -> nanos.addAndGet(10), () -> 1234);
+    }
+
+    private SchedulingBenchmarkCommand command(Path output, LongSupplier cpu, LongSupplier mainCpu, LongSupplier allocated,
+                                                Supplier<SchedulingBenchmarkCommand.GcCounters> gc) {
+        JavaPlugin plugin = mock(JavaPlugin.class);
+        when(plugin.getDataFolder()).thenReturn(output.toFile());
+        when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
+        AtomicLong nanos = new AtomicLong(1000);
+        return new SchedulingBenchmarkCommand(plugin, cpu, () -> nanos.addAndGet(10), () -> 1234, mainCpu, allocated, gc);
     }
 
     private static void record(SchedulingBenchmarkCommand command, CommandSender sender) {
@@ -91,28 +104,42 @@ class SchedulingBenchmarkCommandTest {
         CommandSender sender = mock(CommandSender.class);
         record(command, sender);
         command.execute(sender, "schedulingbench", new String[]{"status"});
-        verify(sender).sendMessage(startsWith("failed java.nio.file.FileAlreadyExistsException"));
+        verify(sender).sendMessage("failed java.nio.file.FileAlreadyExistsException: " + file);
     }
 
     @Test void fixedSettlingRetainsRawTicksAndAlignsCpuWithMeasurement() throws Exception {
         LongSupplier cpu = mock(LongSupplier.class);
         when(cpu.getAsLong()).thenReturn(100L, 450L);
-        SchedulingBenchmarkCommand command = command(directory, cpu);
+        LongSupplier mainCpu = mock(LongSupplier.class);
+        when(mainCpu.getAsLong()).thenReturn(1_000L, 1_450L);
+        LongSupplier allocated = mock(LongSupplier.class);
+        when(allocated.getAsLong()).thenReturn(2_000L, 4_000L);
+        Supplier<SchedulingBenchmarkCommand.GcCounters> gc = mock(Supplier.class);
+        when(gc.get()).thenReturn(new SchedulingBenchmarkCommand.GcCounters(5L, 20L),
+            new SchedulingBenchmarkCommand.GcCounters(7L, 45L));
+        SchedulingBenchmarkCommand command = command(directory, cpu, mainCpu, allocated, gc);
         CommandSender sender = mock(CommandSender.class);
         assertTrue(command.execute(sender, "schedulingbench", new String[]{"start", "20", "2"}));
         command.onTick(new ServerTickEndEvent(100, 999, 0));
         for (int i = 0; i < 22; i++) {
             command.onTickStart(new ServerTickStartEvent(101 + i));
-            if (i < 2) verifyNoInteractions(cpu);
+            // A duplicate start event must not resample the first boundary.
+            command.onTickStart(new ServerTickStartEvent(101 + i));
+            if (i < 2) verifyNoInteractions(cpu, mainCpu, allocated, gc);
             command.onTick(new ServerTickEndEvent(101 + i, i < 2 ? 100 : i - 1, 0));
             // A duplicate end event must not advance the measurement.
             command.onTick(new ServerTickEndEvent(101 + i, 999, 0));
+            int reads = i < 2 ? 0 : i < 21 ? 1 : 2;
+            verify(cpu, times(reads)).getAsLong();
+            verify(mainCpu, times(reads)).getAsLong();
+            verify(allocated, times(reads)).getAsLong();
+            verify(gc, times(reads)).get();
         }
-        verify(cpu, times(2)).getAsLong();
         command.execute(sender, "schedulingbench", new String[]{"status"});
         verify(sender).sendMessage(contains("complete ticks=20 first=103 last=122 mean=10.500000 median=10.500000 p95=19.000000 p99=20.000000"));
         verify(sender).sendMessage(contains("settleTicks=2 allTicks=22 allFirst=101 allmean=18.636364"));
-        verify(sender).sendMessage(contains("processCpuNs=350 elapsedNs=390"));
+        verify(sender).sendMessage(contains("processCpuNs=350 elapsedNs=390 mainThreadCpuNs=450"
+            + " mainThreadAllocatedBytes=2000 gcCollections=2 gcMillis=25"));
         try (var files = Files.list(directory)) {
             var rows = Files.readAllLines(files.findFirst().orElseThrow());
             assertEquals(23, rows.size());
@@ -131,6 +158,7 @@ class SchedulingBenchmarkCommandTest {
         record(command, sender);
         command.execute(sender, "schedulingbench", new String[]{"status"});
         verify(sender).sendMessage(contains("processCpuNs=NA"));
+        verify(sender).sendMessage(contains("mainThreadCpuNs=NA mainThreadAllocatedBytes=NA gcCollections=NA gcMillis=NA"));
     }
 
     @Test void thresholdCountsAreStrictAndDoNotReplacePercentiles() {
@@ -155,5 +183,90 @@ class SchedulingBenchmarkCommandTest {
         command.execute(sender, "schedulingbench", new String[]{"status"});
         verify(sender).sendMessage(contains("processCpuNs=NA"));
         verify(cpu, times(2)).getAsLong();
+    }
+
+    @Test void unavailableOrBackwardsCountersAreReportedAsNa() {
+        for (long[] readings : new long[][]{{-1L, 10L}, {10L, -1L}, {10L, 9L}}) {
+            LongSupplier mainCpu = mock(LongSupplier.class);
+            when(mainCpu.getAsLong()).thenReturn(readings[0], readings[1]);
+            LongSupplier allocated = mock(LongSupplier.class);
+            when(allocated.getAsLong()).thenReturn(readings[0], readings[1]);
+            Supplier<SchedulingBenchmarkCommand.GcCounters> gc = mock(Supplier.class);
+            when(gc.get()).thenReturn(new SchedulingBenchmarkCommand.GcCounters(readings[0], readings[0]),
+                new SchedulingBenchmarkCommand.GcCounters(readings[1], readings[1]));
+            SchedulingBenchmarkCommand command = command(directory, () -> 100L, mainCpu, allocated, gc);
+            CommandSender sender = mock(CommandSender.class);
+            record(command, sender);
+            command.execute(sender, "schedulingbench", new String[]{"status"});
+            verify(sender).sendMessage(contains("mainThreadCpuNs=NA mainThreadAllocatedBytes=NA gcCollections=NA gcMillis=NA"));
+        }
+    }
+
+    @Test void zeroCounterDifferencesRemainValid() {
+        SchedulingBenchmarkCommand command = command(directory, () -> 100L, () -> 0L, () -> 0L,
+            () -> new SchedulingBenchmarkCommand.GcCounters(0L, 0L));
+        CommandSender sender = mock(CommandSender.class);
+        record(command, sender);
+        command.execute(sender, "schedulingbench", new String[]{"status"});
+        verify(sender).sendMessage(contains("mainThreadCpuNs=0 mainThreadAllocatedBytes=0 gcCollections=0 gcMillis=0"));
+    }
+
+    @Test void supportedThreadCountersAreEnabledOnceAndReadFromCurrentThread() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            com.sun.management.ThreadMXBean threads = mock(com.sun.management.ThreadMXBean.class);
+            when(threads.isCurrentThreadCpuTimeSupported()).thenReturn(true);
+            when(threads.isThreadCpuTimeEnabled()).thenReturn(enabled);
+            when(threads.isThreadAllocatedMemorySupported()).thenReturn(true);
+            when(threads.isThreadAllocatedMemoryEnabled()).thenReturn(enabled);
+            when(threads.getCurrentThreadCpuTime()).thenReturn(123L);
+            when(threads.getThreadAllocatedBytes(Thread.currentThread().threadId())).thenReturn(456L);
+
+            LongSupplier cpu = SchedulingBenchmarkCommand.mainThreadCpuClock(threads);
+            LongSupplier allocated = SchedulingBenchmarkCommand.mainThreadAllocatedBytesClock(threads);
+            verify(threads, times(enabled ? 0 : 1)).setThreadCpuTimeEnabled(true);
+            verify(threads, times(enabled ? 0 : 1)).setThreadAllocatedMemoryEnabled(true);
+            verify(threads, never()).getCurrentThreadCpuTime();
+            verify(threads, never()).getThreadAllocatedBytes(anyLong());
+            assertEquals(123L, cpu.getAsLong());
+            assertEquals(456L, allocated.getAsLong());
+            verify(threads).getCurrentThreadCpuTime();
+            verify(threads).getThreadAllocatedBytes(Thread.currentThread().threadId());
+        }
+    }
+
+    @Test void unsupportedThreadCountersAreUnavailableWithoutReadingOrEnabling() {
+        ThreadMXBean threads = mock(ThreadMXBean.class);
+        assertEquals(-1L, SchedulingBenchmarkCommand.mainThreadCpuClock(threads).getAsLong());
+        assertEquals(-1L, SchedulingBenchmarkCommand.mainThreadAllocatedBytesClock(threads).getAsLong());
+        verify(threads, never()).setThreadCpuTimeEnabled(anyBoolean());
+        verify(threads, never()).getCurrentThreadCpuTime();
+
+        com.sun.management.ThreadMXBean allocation = mock(com.sun.management.ThreadMXBean.class);
+        assertEquals(-1L, SchedulingBenchmarkCommand.mainThreadAllocatedBytesClock(allocation).getAsLong());
+        verify(allocation, never()).setThreadAllocatedMemoryEnabled(anyBoolean());
+        verify(allocation, never()).getThreadAllocatedBytes(anyLong());
+    }
+
+    @Test void gcCountersSumCollectorsAndKeepUnavailableMetricsSeparate() {
+        GarbageCollectorMXBean first = mock(GarbageCollectorMXBean.class);
+        when(first.getCollectionCount()).thenReturn(2L);
+        when(first.getCollectionTime()).thenReturn(5L);
+        GarbageCollectorMXBean second = mock(GarbageCollectorMXBean.class);
+        when(second.getCollectionCount()).thenReturn(3L);
+        when(second.getCollectionTime()).thenReturn(7L);
+        Supplier<SchedulingBenchmarkCommand.GcCounters> gc = SchedulingBenchmarkCommand.garbageCollectionClock(List.of(first, second));
+        assertEquals(new SchedulingBenchmarkCommand.GcCounters(5L, 12L), gc.get());
+        verify(first).getCollectionCount();
+        verify(first).getCollectionTime();
+        verify(second).getCollectionCount();
+        verify(second).getCollectionTime();
+
+        when(second.getCollectionCount()).thenReturn(-1L);
+        assertEquals(new SchedulingBenchmarkCommand.GcCounters(-1L, 12L), gc.get());
+        when(second.getCollectionCount()).thenReturn(3L);
+        when(second.getCollectionTime()).thenReturn(-1L);
+        assertEquals(new SchedulingBenchmarkCommand.GcCounters(5L, -1L), gc.get());
+        assertEquals(new SchedulingBenchmarkCommand.GcCounters(-1L, -1L),
+            SchedulingBenchmarkCommand.garbageCollectionClock(List.of()).get());
     }
 }

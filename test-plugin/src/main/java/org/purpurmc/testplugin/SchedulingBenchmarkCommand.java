@@ -3,7 +3,9 @@ package org.purpurmc.testplugin;
 import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 import com.destroystokyo.paper.event.server.ServerTickStartEvent;
 import java.io.IOException;
+import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -11,6 +13,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.event.EventHandler;
@@ -23,6 +26,9 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
     private final LongSupplier processCpuClock;
     private final LongSupplier nanoClock;
     private final LongSupplier epochClock;
+    private final LongSupplier mainThreadCpuClock;
+    private final LongSupplier mainThreadAllocatedBytesClock;
+    private final Supplier<GcCounters> gcClock;
     private double[] samples;
     private int[] sampleTicks;
     private long[] tickStarts;
@@ -31,6 +37,9 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
     private long epochAnchor;
     private long nanoAnchor;
     private long cpuStart;
+    private long mainThreadCpuStart;
+    private long mainThreadAllocatedBytesStart;
+    private GcCounters gcStart;
     private int count;
     private int firstTick;
     private int lastTick;
@@ -39,15 +48,59 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
 
     SchedulingBenchmarkCommand(JavaPlugin plugin) {
         this(plugin, () -> ((com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getProcessCpuTime(),
-            System::nanoTime, System::currentTimeMillis);
+            System::nanoTime, System::currentTimeMillis,
+            mainThreadCpuClock(ManagementFactory.getThreadMXBean()),
+            mainThreadAllocatedBytesClock(ManagementFactory.getThreadMXBean()),
+            garbageCollectionClock(ManagementFactory.getGarbageCollectorMXBeans()));
     }
 
     SchedulingBenchmarkCommand(JavaPlugin plugin, LongSupplier processCpuClock, LongSupplier nanoClock, LongSupplier epochClock) {
+        this(plugin, processCpuClock, nanoClock, epochClock, () -> -1L, () -> -1L, () -> new GcCounters(-1L, -1L));
+    }
+
+    SchedulingBenchmarkCommand(JavaPlugin plugin, LongSupplier processCpuClock, LongSupplier nanoClock, LongSupplier epochClock,
+                               LongSupplier mainThreadCpuClock, LongSupplier mainThreadAllocatedBytesClock, Supplier<GcCounters> gcClock) {
         super("schedulingbench", "Records actual per-tick durations", "/schedulingbench <start ticks [settleTicks]|status|census>", List.of());
         this.plugin = plugin;
         this.processCpuClock = processCpuClock;
         this.nanoClock = nanoClock;
         this.epochClock = epochClock;
+        this.mainThreadCpuClock = mainThreadCpuClock;
+        this.mainThreadAllocatedBytesClock = mainThreadAllocatedBytesClock;
+        this.gcClock = gcClock;
+    }
+
+    static LongSupplier mainThreadCpuClock(ThreadMXBean threads) {
+        if (!threads.isCurrentThreadCpuTimeSupported()) return () -> -1L;
+        if (!threads.isThreadCpuTimeEnabled()) threads.setThreadCpuTimeEnabled(true);
+        return threads::getCurrentThreadCpuTime;
+    }
+
+    static LongSupplier mainThreadAllocatedBytesClock(ThreadMXBean threads) {
+        if (!(threads instanceof com.sun.management.ThreadMXBean allocation)
+            || !allocation.isThreadAllocatedMemorySupported()) return () -> -1L;
+        if (!allocation.isThreadAllocatedMemoryEnabled()) allocation.setThreadAllocatedMemoryEnabled(true);
+        return () -> allocation.getThreadAllocatedBytes(Thread.currentThread().threadId());
+    }
+
+    static Supplier<GcCounters> garbageCollectionClock(List<GarbageCollectorMXBean> collectors) {
+        return () -> {
+            if (collectors.isEmpty()) return new GcCounters(-1L, -1L);
+            long collections = 0L, millis = 0L;
+            for (GarbageCollectorMXBean collector : collectors) {
+                long count = collector.getCollectionCount();
+                long time = collector.getCollectionTime();
+                collections = collections < 0 || count < 0 ? -1L : collections + count;
+                millis = millis < 0 || time < 0 ? -1L : millis + time;
+            }
+            return new GcCounters(collections, millis);
+        };
+    }
+
+    record GcCounters(long collections, long millis) {}
+
+    private static String counterDifference(long start, long end) {
+        return start < 0 || end < start ? "NA" : Long.toString(end - start);
     }
 
     @Override
@@ -108,14 +161,19 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
 
     @EventHandler
     public void onTickStart(ServerTickStartEvent event) {
-        if (this.samples == null) return;
+        if (this.samples == null || !this.waitingForNextTick) return;
         this.waitingForNextTick = false;
         this.tickStarts[this.count] = this.nanoClock.getAsLong();
         if (this.count == 0) {
             this.nanoAnchor = this.tickStarts[0];
             this.epochAnchor = this.epochClock.getAsLong();
         }
-        if (this.count == this.settleTicks) this.cpuStart = this.processCpuClock.getAsLong();
+        if (this.count == this.settleTicks) {
+            this.cpuStart = this.processCpuClock.getAsLong();
+            this.mainThreadCpuStart = this.mainThreadCpuClock.getAsLong();
+            this.mainThreadAllocatedBytesStart = this.mainThreadAllocatedBytesClock.getAsLong();
+            this.gcStart = this.gcClock.get();
+        }
     }
 
     @EventHandler
@@ -129,7 +187,14 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
         this.samples[this.count++] = event.getTickDuration();
         if (this.count != this.samples.length) return;
         long cpuEnd = this.processCpuClock.getAsLong();
-        String processCpuNs = this.cpuStart < 0 || cpuEnd < this.cpuStart ? "NA" : Long.toString(cpuEnd - this.cpuStart);
+        long mainThreadCpuEnd = this.mainThreadCpuClock.getAsLong();
+        long mainThreadAllocatedBytesEnd = this.mainThreadAllocatedBytesClock.getAsLong();
+        GcCounters gcEnd = this.gcClock.get();
+        String processCpuNs = counterDifference(this.cpuStart, cpuEnd);
+        String mainThreadCpuNs = counterDifference(this.mainThreadCpuStart, mainThreadCpuEnd);
+        String mainThreadAllocatedBytes = counterDifference(this.mainThreadAllocatedBytesStart, mainThreadAllocatedBytesEnd);
+        String gcCollections = counterDifference(this.gcStart.collections(), gcEnd.collections());
+        String gcMillis = counterDifference(this.gcStart.millis(), gcEnd.millis());
         long elapsedNs = this.tickEnds[this.count - 1] - this.tickStarts[this.settleTicks];
         double[] completed = this.samples;
         int[] completedTicks = this.sampleTicks;
@@ -156,9 +221,11 @@ final class SchedulingBenchmarkCommand extends Command implements Listener {
         Statistics measured = statistics(completed, this.settleTicks);
         Statistics all = this.settleTicks == 0 ? measured : statistics(completed, 0);
         this.result = String.format(Locale.ROOT,
-            "complete ticks=%d first=%d last=%d %s file=%s settleTicks=%d allTicks=%d allFirst=%d %s processCpuNs=%s elapsedNs=%d",
+            "complete ticks=%d first=%d last=%d %s file=%s settleTicks=%d allTicks=%d allFirst=%d %s processCpuNs=%s elapsedNs=%d"
+                + " mainThreadCpuNs=%s mainThreadAllocatedBytes=%s gcCollections=%s gcMillis=%s",
             completed.length - this.settleTicks, this.firstTick, this.lastTick, measured.format(""), output,
-            this.settleTicks, completed.length, completedTicks[0], all.format("all"), processCpuNs, elapsedNs);
+            this.settleTicks, completed.length, completedTicks[0], all.format("all"), processCpuNs, elapsedNs,
+            mainThreadCpuNs, mainThreadAllocatedBytes, gcCollections, gcMillis);
         this.tickStarts = null;
         this.tickEnds = null;
         this.plugin.getLogger().info("SCHEDULING_BENCH " + this.result);

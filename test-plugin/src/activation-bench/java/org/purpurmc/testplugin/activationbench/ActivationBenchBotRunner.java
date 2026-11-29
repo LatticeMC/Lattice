@@ -144,22 +144,16 @@ public final class ActivationBenchBotRunner {
             allConnectedAfterSettle = countUnhealthy(states) <= config.maxBotFailures;
         }
 
-        boolean held = allConnectedAfterSettle;
-        if (held) {
-            long holdDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.holdSeconds);
-            long nextMoveAt = System.nanoTime();
-            while (System.nanoTime() < holdDeadline) {
-                if (countUnhealthy(states) > config.maxBotFailures) {
-                    held = false;
-                    break;
-                }
-                nextMoveAt = sendPeriodicMoves(states, nextMoveAt, config);
-                Thread.sleep(POLL_MILLIS);
-            }
-            held = held && countUnhealthy(states) <= config.maxBotFailures;
+        HoldResult hold = new HoldResult(false, false);
+        if (allLoggedIn && gameReady && initialPositionReady && allConnectedAfterSettle
+            && countUnhealthy(states) <= config.maxBotFailures) {
+            System.out.println("ACTIVATION_BENCH_READY {\"bots\":" + config.bots
+                + ",\"allLoggedIn\":true,\"gameReady\":true,\"initialPositionReady\":true,\"allConnectedAfterSettle\":true}");
+            System.out.flush();
+            hold = awaitHold(states, config);
         }
 
-        boolean success = allLoggedIn && gameReady && initialPositionReady && allConnectedAfterSettle && held;
+        boolean success = allLoggedIn && gameReady && initialPositionReady && allConnectedAfterSettle && hold.healthy();
         String finishedAt = Instant.now().toString();
         List<BotSnapshot> snapshots = new ArrayList<>(states.size());
         for (BotState state : states) {
@@ -169,8 +163,32 @@ public final class ActivationBenchBotRunner {
             state.close();
         }
         return new Result(success, startedAt, finishedAt, states, snapshots,
-            allLoggedIn, gameReady, initialPositionReady, allConnectedAfterSettle, held);
+            allLoggedIn, gameReady, initialPositionReady, allConnectedAfterSettle, hold.healthy(), hold.stopRequested());
     }
+
+    private static HoldResult awaitHold(List<BotState> states, Config config) throws InterruptedException {
+        boolean healthy = true;
+        boolean stopRequested = false;
+        long holdDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.holdSeconds);
+        long nextMoveAt = System.nanoTime();
+        while (System.nanoTime() < holdDeadline) {
+            // A stop request cannot hide a disconnect or packet error.
+            if (countUnhealthy(states) > config.maxBotFailures) {
+                healthy = false;
+                break;
+            }
+            if (config.stopFile != null && Files.isRegularFile(config.stopFile)) {
+                stopRequested = true;
+                break;
+            }
+            nextMoveAt = sendPeriodicMoves(states, nextMoveAt, config);
+            Thread.sleep(POLL_MILLIS);
+        }
+        healthy = healthy && countUnhealthy(states) <= config.maxBotFailures;
+        return new HoldResult(healthy, stopRequested);
+    }
+
+    private record HoldResult(boolean healthy, boolean stopRequested) {}
 
     /** Number of bots that can no longer be counted on; compared against the configured tolerance. */
     private static int countUnhealthy(List<BotState> states) {
@@ -297,6 +315,7 @@ public final class ActivationBenchBotRunner {
         private final long gameReadyTimeoutSeconds;
         private final long positionReadyTimeoutSeconds;
         private final Path output;
+        private final Path stopFile;
         private final MovePattern movePattern;
         private final double moveRange;
         private final double moveSpeed;
@@ -305,7 +324,7 @@ public final class ActivationBenchBotRunner {
 
         private Config(String host, int port, int bots, String prefix, long holdSeconds, long gameReadyTimeoutSeconds,
                        long positionReadyTimeoutSeconds, Path output, MovePattern movePattern, double moveRange,
-                       double moveSpeed, long moveIntervalMillis, long maxBotFailures) {
+                       double moveSpeed, long moveIntervalMillis, long maxBotFailures, Path stopFile) {
             this.host = host;
             this.port = port;
             this.bots = bots;
@@ -314,6 +333,7 @@ public final class ActivationBenchBotRunner {
             this.gameReadyTimeoutSeconds = gameReadyTimeoutSeconds;
             this.positionReadyTimeoutSeconds = positionReadyTimeoutSeconds;
             this.output = output;
+            this.stopFile = stopFile;
             this.movePattern = movePattern;
             this.moveRange = moveRange;
             this.moveSpeed = moveSpeed;
@@ -330,6 +350,7 @@ public final class ActivationBenchBotRunner {
             long gameReadyTimeoutSeconds = DEFAULT_GAME_READY_TIMEOUT_SECONDS;
             long positionReadyTimeoutSeconds = DEFAULT_POSITION_READY_TIMEOUT_SECONDS;
             Path output = null;
+            Path stopFile = null;
             MovePattern movePattern = MovePattern.NONE;
             double moveRange = 48.0;
             double moveSpeed = 4.5;
@@ -356,6 +377,10 @@ public final class ActivationBenchBotRunner {
                     case "--position-ready-timeout-seconds" -> positionReadyTimeoutSeconds = parseLong(value, option,
                         MIN_POSITION_READY_TIMEOUT_SECONDS, MAX_POSITION_READY_TIMEOUT_SECONDS);
                     case "--output" -> output = Path.of(value);
+                    case "--stop-file" -> {
+                        if (value.isBlank()) throw new IllegalArgumentException("--stop-file must not be blank");
+                        stopFile = Path.of(value);
+                    }
                     case "--move-pattern" -> movePattern = parseMovePattern(value);
                     case "--move-range" -> moveRange = parseDouble(value, option, 1.0, 10000.0);
                     case "--move-speed" -> moveSpeed = parseDouble(value, option, 0.1, 100.0);
@@ -379,7 +404,7 @@ public final class ActivationBenchBotRunner {
             }
             return new Config(host, port, bots, prefix, holdSeconds, gameReadyTimeoutSeconds,
                 positionReadyTimeoutSeconds, output, movePattern, moveRange, moveSpeed, moveIntervalMillis,
-                maxBotFailures);
+                maxBotFailures, stopFile);
         }
 
         private static boolean isSupportedBotCount(int value) {
@@ -769,11 +794,12 @@ public final class ActivationBenchBotRunner {
         private final boolean initialPositionReady;
         private final boolean allConnectedAfterSettle;
         private final boolean held;
+        private final boolean stopRequested;
 
         private Result(boolean success, String startedAt, String finishedAt, List<BotState> states,
                        List<BotSnapshot> snapshots, boolean allLoggedIn, boolean gameReady,
                        boolean initialPositionReady, boolean allConnectedAfterSettle,
-                       boolean held) {
+                       boolean held, boolean stopRequested) {
             this.success = success;
             this.startedAt = startedAt;
             this.finishedAt = finishedAt;
@@ -784,6 +810,7 @@ public final class ActivationBenchBotRunner {
             this.initialPositionReady = initialPositionReady;
             this.allConnectedAfterSettle = allConnectedAfterSettle;
             this.held = held;
+            this.stopRequested = stopRequested;
         }
 
         private String toJson(Config config) {
@@ -799,6 +826,7 @@ public final class ActivationBenchBotRunner {
             field(json, "prefix", json(config.prefix)).append(',');
             field(json, "movePattern", json(config.movePattern.name())).append(',');
             field(json, "holdSeconds", Long.toString(config.holdSeconds)).append(',');
+            field(json, "stopRequested", Boolean.toString(stopRequested)).append(',');
             field(json, "gameReadyTimeoutSeconds", Long.toString(config.gameReadyTimeoutSeconds)).append(',');
             field(json, "positionReadyTimeoutSeconds", Long.toString(config.positionReadyTimeoutSeconds)).append(',');
             field(json, "settleWindowSeconds", "2").append(',');
@@ -807,7 +835,7 @@ public final class ActivationBenchBotRunner {
             field(json, "checks", "{\"allLoggedIn\":" + allLoggedIn + ",\"gameStateReady\":" + gameReady
                 + ",\"initialPositionReady\":" + initialPositionReady
                 + ",\"allConnectedAfterSettle\":" + allConnectedAfterSettle
-                + ",\"heldForRequestedSeconds\":" + held + "}").append(',');
+                + ",\"heldForRequestedSeconds\":" + (held && !stopRequested) + "}").append(',');
             json.append("\"botNames\":[");
             for (int index = 0; index < snapshots.size(); index++) {
                 if (index > 0) {

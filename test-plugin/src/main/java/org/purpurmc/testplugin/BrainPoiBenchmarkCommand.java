@@ -4,6 +4,7 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -30,7 +31,7 @@ import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
-/** 仅用于新建的专用验收世界，不修改村民的 POI 记忆或行为实现。 */
+/** 仅用于专用验收世界的新建或保存快照导入，不修改村民的 POI 记忆或行为实现。 */
 final class BrainPoiBenchmarkCommand extends Command implements Listener {
     static final int GROUPS = 25, PER_GROUP = 80, TARGET = GROUPS * PER_GROUP;
     private final JavaPlugin plugin;
@@ -43,7 +44,7 @@ final class BrainPoiBenchmarkCommand extends Command implements Listener {
     private long phaseStart;
 
     BrainPoiBenchmarkCommand(JavaPlugin plugin) {
-        super("brainpoibench", "Builds an isolated real-POI workload", "/brainpoibench <prepare|status|census|phase work|meet|rest>", List.of());
+        super("brainpoibench", "Builds an isolated real-POI workload", "/brainpoibench <prepare|attach|status|census|phase work|meet|rest>", List.of());
         this.plugin = plugin;
     }
 
@@ -64,6 +65,10 @@ final class BrainPoiBenchmarkCommand extends Command implements Listener {
                 long time = timeForPhase(args[1]);
                 world.setTime(time); phase = args[1]; phaseStart = world.getGameTime();
                 sender.sendMessage("phase=" + phase + " phaseStart=" + phaseStart);
+            } else if (args.length == 1 && args[0].equals("attach") && state.equals("idle")) {
+                if (!Boolean.getBoolean("lattice.brainPoiBenchmark")) throw new IllegalStateException("Explicit fixture property required");
+                attach();
+                sender.sendMessage(status());
             } else if (args.length == 1 && args[0].equals("prepare") && state.equals("idle")) {
                 if (!Boolean.getBoolean("lattice.brainPoiBenchmark")) throw new IllegalStateException("Explicit fixture property required");
                 world = plugin.getServer().getWorld("world");
@@ -84,6 +89,50 @@ final class BrainPoiBenchmarkCommand extends Command implements Listener {
             sender.sendMessage("failed " + error);
             plugin.getLogger().log(java.util.logging.Level.SEVERE, "Brain POI fixture failed", error);
             return false;
+        }
+    }
+
+    private void attach() {
+        World savedWorld = plugin.getServer().getWorld("world");
+        if (savedWorld == null || savedWorld.getWorldType() != org.bukkit.WorldType.FLAT) {
+            throw new IllegalStateException("A saved flat POI world is required");
+        }
+        world = savedWorld;
+        try {
+            // Load the complete saved footprint before counting entities; unloaded villagers are not visible to Bukkit.
+            for (int chunk = 0; chunk < 26 * 26; chunk++) {
+                Chunk loaded = world.getChunkAt(-12 + chunk % 26, -12 + chunk / 26);
+                loaded.addPluginChunkTicket(plugin); tickets.add(loaded);
+            }
+            List<Villager> existing = new ArrayList<>(world.getEntitiesByClass(Villager.class));
+            if (existing.size() != TARGET) throw new IllegalStateException("Saved fixture requires exactly " + TARGET + " villagers, got " + existing.size());
+            List<List<Villager>> groups = new ArrayList<>(GROUPS);
+            for (int group = 0; group < GROUPS; group++) groups.add(new ArrayList<>());
+            for (Villager villager : existing) {
+                Location position = villager.getLocation();
+                int group = -1;
+                for (int candidate = 0; candidate < GROUPS; candidate++) {
+                    if (position.getX() > originX(candidate) && position.getX() < originX(candidate) + 33
+                        && position.getZ() > originZ(candidate) && position.getZ() < originZ(candidate) + 35) {
+                        group = candidate;
+                        break;
+                    }
+                }
+                if (group == -1) throw new IllegalStateException("Saved villager is outside the POI enclosures: " + villager.getUniqueId());
+                groups.get(group).add(villager);
+            }
+            for (int group = 0; group < GROUPS; group++) {
+                List<Villager> members = groups.get(group);
+                if (members.size() != PER_GROUP) throw new IllegalStateException("Saved fixture group " + group + " requires " + PER_GROUP + " villagers, got " + members.size());
+                members.sort(Comparator.comparing(Villager::getUniqueId));
+            }
+            // Preserve index/PER_GROUP as the enclosure identity used by census.
+            for (List<Villager> members : groups) villagers.addAll(members);
+            phase = "work"; phaseStart = world.getGameTime(); failure = "none"; state = "ready";
+        } catch (RuntimeException error) {
+            shutdown();
+            villagers.clear(); world = null;
+            throw error;
         }
     }
 
@@ -163,19 +212,47 @@ final class BrainPoiBenchmarkCommand extends Command implements Listener {
     private static String key(Location location) { return location.getBlockX() + ":" + location.getBlockY() + ":" + location.getBlockZ(); }
     private static void add(Map<String, Long> values, String name) { values.merge(name, 1L, Long::sum); }
 
+    static void recordBrainPriority(Object handle, Map<String, Long> values, Map<Class<?>, Field> fields) throws ReflectiveOperationException {
+        Class<?> type = handle.getClass();
+        if (!fields.containsKey(type)) {
+            Field priority;
+            try {
+                // Leaf 的字段声明在 Entity，getField 同时查找继承的 public 字段。
+                priority = type.getField("activatedPriority");
+            } catch (NoSuchFieldException unsupported) {
+                priority = null;
+            }
+            if (priority != null) priority.setAccessible(true);
+            fields.put(type, priority);
+        }
+        Field priority = fields.get(type);
+        if (priority == null) {
+            add(values, "brainPriorityUnsupported");
+            return;
+        }
+        int value = priority.getInt(handle);
+        add(values, value == 1 ? "brainPriorityOne" : "brainPriorityOther");
+        values.merge("brainPriorityMin", (long) value, Math::min);
+        values.merge("brainPriorityMax", (long) value, Math::max);
+    }
+
     private String census() throws Exception {
         Map<String, Long> values = new LinkedHashMap<>();
         for (String name : List.of("live", "adult", "ai", "inBounds", "entityTicking", "home", "job", "meeting", "invalidMemory",
             "duplicateHome", "duplicateJob", "potentialJob", "worked", "slept", "workedSincePhase", "sleptSincePhase", "sleeping",
-            "meetWithin6", "nativeEnabled", "nativeNull", "activityWork", "activityMeet", "activityRest")) values.put(name, 0L);
+            "meetWithin6", "nativeEnabled", "nativeNull", "nativeUnsupported", "activityWork", "activityMeet", "activityRest",
+            "brainPriorityOne", "brainPriorityOther", "brainPriorityUnsupported")) values.put(name, 0L);
+        Map<Class<?>, Field> brainPriorityFields = new HashMap<>();
         Map<String, Integer> references = new HashMap<>();
         Set<String> homes = new HashSet<>(), jobs = new HashSet<>();
         int[] groupNear = new int[GROUPS];
+        long ageSum = 0; int ageMin = Integer.MAX_VALUE, ageMax = Integer.MIN_VALUE;
         List<String> rows = new ArrayList<>(); rows.add("uuid,group,home,job,meeting,worked,slept,sleeping,activity");
         for (int index = 0; index < villagers.size(); index++) {
             Villager villager = villagers.get(index); int group = index / PER_GROUP;
             if (!villager.isValid()) continue;
             add(values, "live"); if (villager.isAdult()) add(values, "adult"); if (villager.hasAI()) add(values, "ai");
+            int age = villager.getTicksLived(); ageSum += age; ageMin = Math.min(ageMin, age); ageMax = Math.max(ageMax, age);
             Location position = villager.getLocation();
             if (position.getX() > originX(group) && position.getX() < originX(group) + 33
                 && position.getZ() > originZ(group) && position.getZ() < originZ(group) + 35) add(values, "inBounds");
@@ -200,14 +277,29 @@ final class BrainPoiBenchmarkCommand extends Command implements Listener {
             if (villager.isSleeping()) add(values, "sleeping");
             if (meeting != null && world.equals(meeting.getWorld()) && position.distanceSquared(meeting) <= 36) { add(values, "meetWithin6"); groupNear[group]++; }
             Object handle = villager.getClass().getMethod("getHandle").invoke(villager);
+            recordBrainPriority(handle, values, brainPriorityFields);
             Object brain = handle.getClass().getMethod("getBrain").invoke(handle);
-            Object plan = field(brain, "latticeNativeEligibilityPlan");
-            if (plan == null) add(values, "nativeNull"); else if (field(plan, "batch") != null) add(values, "nativeEnabled");
+            Field planField = null;
+            try {
+                planField = brain.getClass().getDeclaredField("latticeNativeEligibilityPlan");
+            } catch (NoSuchFieldException unsupported) {
+                add(values, "nativeUnsupported");
+            }
+            if (planField != null) {
+                planField.setAccessible(true);
+                Object plan = planField.get(brain);
+                if (plan == null) add(values, "nativeNull"); else if (field(plan, "batch") != null) add(values, "nativeEnabled");
+            }
             String activity = brain.getClass().getMethod("getActiveNonCoreActivity").invoke(brain).toString();
             if (activity.contains("work")) add(values, "activityWork"); if (activity.contains("meet")) add(values, "activityMeet"); if (activity.contains("rest")) add(values, "activityRest");
             rows.add(villager.getUniqueId() + "," + group + "," + (home == null ? "" : key(home)) + "," + (job == null ? "" : key(job))
                 + "," + (meeting == null ? "" : key(meeting)) + "," + worked + "," + slept + "," + villager.isSleeping() + "," + activity);
         }
+        values.put("ageSum", ageSum);
+        values.put("ageMin", values.get("live") == 0 ? 0L : (long) ageMin);
+        values.put("ageMax", values.get("live") == 0 ? 0L : (long) ageMax);
+        values.putIfAbsent("brainPriorityMin", 0L);
+        values.putIfAbsent("brainPriorityMax", 0L);
         values.put("meetGroups", (long) java.util.Arrays.stream(groupNear).filter(n -> n > 0).count());
         values.put("worldVillagers", (long) world.getEntitiesByClass(Villager.class).size());
         inspectPoi(values, references);

@@ -14,6 +14,7 @@ public class TestPlugin extends JavaPlugin implements Listener {
     private EntityStressCommand entityStress;
     private VisibilityBenchmarkCommand visibilityBenchmark;
     private BrainPoiBenchmarkCommand brainPoiBenchmark;
+    private EquipmentWorkloadCommand equipmentWorkload;
 
     @Override
     public void onEnable() {
@@ -59,6 +60,10 @@ public class TestPlugin extends JavaPlugin implements Listener {
             this.getServer().getCommandMap().register(this.getName().toLowerCase(Locale.ROOT), this.brainPoiBenchmark);
             this.getServer().getPluginManager().registerEvents(this.brainPoiBenchmark, this);
         }
+        if (Boolean.getBoolean("lattice.equipmentWorkload")) {
+            this.equipmentWorkload = new EquipmentWorkloadCommand(this);
+            this.getServer().getCommandMap().register(this.getName().toLowerCase(Locale.ROOT), this.equipmentWorkload);
+        }
     }
 
     @EventHandler
@@ -70,6 +75,7 @@ public class TestPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        if (this.equipmentWorkload != null) this.equipmentWorkload.shutdown();
         if (this.brainPoiBenchmark != null) this.brainPoiBenchmark.shutdown();
         if (this.pathfinderBenchmark != null) {
             this.pathfinderBenchmark.shutdown();
