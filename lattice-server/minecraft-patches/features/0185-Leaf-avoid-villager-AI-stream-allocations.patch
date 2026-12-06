@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 6 Dec 2026 16:50:00 +0800
+Subject: [PATCH] Avoid stream and temporary list allocation in villager AI
+
+Adapt the loops in Leaf 1.21.11-174 (3727fcc). Preserve the Lattice
+section traversal order for equal-distance candidates.
+
+diff --git a/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java b/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
+--- a/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
++++ b/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
+@@ -1,5 +1,4 @@
+ package net.minecraft.world.entity.ai.behavior;
+ 
+-import java.util.Comparator;
+ import java.util.Optional;
+ import java.util.UUID;
+@@ -101,7 +100,18 @@
+     public static SectionPos findSectionClosestToVillage(ServerLevel level, SectionPos sectionPos, int radius) {
+-        int i = level.sectionsToVillage(sectionPos);
+-        return SectionPos.cube(sectionPos, radius)
+-            .filter(pos -> level.sectionsToVillage(pos) < i)
+-            .min(Comparator.comparingInt(level::sectionsToVillage))
+-            .orElse(sectionPos);
++        SectionPos closest = sectionPos;
++        int closestDistance = level.sectionsToVillage(sectionPos);
++        // Keep the encounter order of SectionPos.cube for tied distances.
++        for (int z = sectionPos.getZ() - radius; z <= sectionPos.getZ() + radius; ++z) {
++            for (int y = sectionPos.getY() - radius; y <= sectionPos.getY() + radius; ++y) {
++                for (int x = sectionPos.getX() - radius; x <= sectionPos.getX() + radius; ++x) {
++                    SectionPos candidate = SectionPos.of(x, y, z);
++                    int distance = level.sectionsToVillage(candidate);
++                    if (distance < closestDistance) {
++                        closest = candidate;
++                        closestDistance = distance;
++                    }
++                }
++            }
++        }
++        return closest;
+     }
+diff --git a/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+--- a/net/minecraft/world/entity/ai/behavior/GateBehavior.java
++++ b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+@@ -75,8 +75,23 @@
+         // Paper end - Perf: Remove streams from hot code
+-        if (this.behaviors.stream().noneMatch(behavior -> behavior.getStatus() == Behavior.Status.RUNNING)) {
+-            this.doStop(level, entity, gameTime);
++        // tryAdvance retains the post-callback modification check of the original stream.
++        var scan = this.behaviors.entries.spliterator();
++        var check = new RunningCheck();
++        while (scan.tryAdvance(check)) {
++            if (check.running) {
++                return;
++            }
+         }
++        this.doStop(level, entity, gameTime);
+     }
++
++    private static final class RunningCheck implements Consumer<ShufflingList.WeightedEntry<? extends BehaviorControl<?>>> {
++        private boolean running;
++
++        @Override
++        public void accept(ShufflingList.WeightedEntry<? extends BehaviorControl<?>> entry) {
++            this.running = entry.getData().getStatus() == Behavior.Status.RUNNING;
++        }
++    }
+ 
+     @Override
+     public final void doStop(ServerLevel level, E entity, long gameTime) {
+diff --git a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
+--- a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
++++ b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
+@@ -38,21 +38,19 @@
+                                 return true;
+                             } else {
+-                                instance.<List<LivingEntity>>get(nearestLivingEntities)
+-                                    .stream()
+-                                    .filter(nearEntity -> nearEntity instanceof Villager && nearEntity != villager)
+-                                    .map(nearEntity -> (Villager)nearEntity)
+-                                    .filter(LivingEntity::isAlive)
+-                                    .filter(nearVillager -> nearbyWantsJobsite(type.get(), nearVillager, blockPos))
+-                                    .findFirst()
+-                                    .ifPresent(nearVillager -> {
+-                                        walkTarget.erase();
+-                                        lookTarget.erase();
+-                                        potentialJobSite.erase();
+-                                        if (nearVillager.getBrain().getMemory(MemoryModuleType.JOB_SITE).isEmpty()) {
+-                                            BehaviorUtils.setWalkAndLookTargetMemories(nearVillager, blockPos, speedModifier, 1);
+-                                            nearVillager.getBrain().setMemory(MemoryModuleType.POTENTIAL_JOB_SITE, GlobalPos.of(level.dimension(), blockPos));
+-                                            level.debugSynchronizers().updatePoi(blockPos);
+-                                        }
+-                                    });
++                                for (LivingEntity nearEntity : instance.<List<LivingEntity>>get(nearestLivingEntities)) {
++                                    if (!(nearEntity instanceof Villager nearVillager) || nearVillager == villager
++                                        || !nearVillager.isAlive() || !nearbyWantsJobsite(type.get(), nearVillager, blockPos)) {
++                                        continue;
++                                    }
++                                    walkTarget.erase();
++                                    lookTarget.erase();
++                                    potentialJobSite.erase();
++                                    if (nearVillager.getBrain().getMemory(MemoryModuleType.JOB_SITE).isEmpty()) {
++                                        BehaviorUtils.setWalkAndLookTargetMemories(nearVillager, blockPos, speedModifier, 1);
++                                        nearVillager.getBrain().setMemory(MemoryModuleType.POTENTIAL_JOB_SITE, GlobalPos.of(level.dimension(), blockPos));
++                                        level.debugSynchronizers().updatePoi(blockPos);
++                                    }
++                                    break;
++                                }
+                                 return true;
+                             }
+diff --git a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+--- a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+@@ -45,14 +45,16 @@
+-        List<Player> visiblePlayers = new java.util.ArrayList<>();
++        Player nearestVisible = null;
+         List<Player> attackablePlayers = new java.util.ArrayList<>();
+         for (Player player : list) {
+             if (!isEntityTargetable(level, entity, player)) {
+                 continue;
+             }
+-            visiblePlayers.add(player);
++            if (nearestVisible == null) {
++                nearestVisible = player;
++            }
+             if (isEntityAttackable(level, entity, player)) {
+                 attackablePlayers.add(player);
+             }
+         }
+ 
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, visiblePlayers.isEmpty() ? null : visiblePlayers.get(0));
++        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, nearestVisible);
+         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, attackablePlayers);

@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import com.latticemc.lattice.nativelib.NativeEntityQuery;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.Predicate;
 import net.minecraft.SharedConstants;
@@ -43,9 +44,9 @@ class NativeGoalQuerySupportTestSuite {
                     assertEquals(mode == Mode.SORT ? NativeEntityQuery.PredicateKind.NONE
                                     : mode == Mode.ENTITY ? NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC
                                     : NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SPEC,
-                            call.getArgument(13));
+                            call.getArgument(14));
                     assertEquals(mode == Mode.ENTITY || mode == Mode.SORT ? 999 : -1,
-                            (int) call.getArgument(14));
+                            (int) call.getArgument(15));
                     return f.ids.clone();
                 })) {
                     Object result = mode.find(f, player -> {
@@ -101,7 +102,7 @@ class NativeGoalQuerySupportTestSuite {
     }
 
     @Test
-    void columnsAndSortedResultsBelongToEachInvocation() {
+    void columnsAreReusedAndSortedResultsBelongToEachInvocation() {
         Fixture f = new Fixture(8);
         List<Object[]> calls = new ArrayList<>();
         try (var query = mockQuery(true, call -> {
@@ -113,11 +114,32 @@ class NativeGoalQuerySupportTestSuite {
             @SuppressWarnings("unchecked")
             List<Player> second = (List<Player>) Mode.SORT.find(f, player -> true);
             for (int column = 6; column <= 11; ++column) {
-                assertNotSame(calls.get(0)[column], calls.get(1)[column]);
+                assertSame(calls.get(0)[column], calls.get(1)[column]);
             }
+            assertSame(calls.get(0)[21], calls.get(1)[21]);
+            assertSame(calls.get(0)[22], calls.get(1)[22]);
             assertNotSame(first, second);
             second.clear();
             assertEquals(f.players, first);
+        }
+    }
+
+    @Test
+    void reentrantPredicateKeepsOuterScratchAndResultOrder() {
+        Fixture outer = new Fixture(8);
+        Fixture inner = new Fixture(16);
+        try (var query = mockQuery(true, call -> call.<Integer>getArgument(12) == 8
+                ? outer.ids.clone() : inner.ids.clone())) {
+            List<Player> observed = new ArrayList<>();
+            Object result = Mode.SORT.find(outer, player -> {
+                observed.add(player);
+                if (player == outer.players.getFirst()) {
+                    assertSame(inner.players.getFirst(), Mode.PLAYER.find(inner, candidate -> true));
+                }
+                return true;
+            });
+            assertEquals(outer.players, observed);
+            assertEquals(outer.players, result);
         }
     }
 
@@ -147,17 +169,13 @@ class NativeGoalQuerySupportTestSuite {
 
             @Override
             public int size() {
-                return ++this.sizeReads <= 3 ? 8 : 7;
+                return ++this.sizeReads == 1 ? 8 : 7;
             }
         };
         try (var query = mockQuery(true, call -> {
+            assertEquals(7, (int) call.getArgument(12));
             assertArrayEquals(new int[] {f.ids[6], f.ids[5], f.ids[4], f.ids[3], f.ids[2], f.ids[1], f.ids[0]},
-                    call.getArgument(6));
-            assertEquals(7, ((int[]) call.getArgument(7)).length);
-            assertEquals(7 * NativeEntityQuery.POSITION_STRIDE, ((double[]) call.getArgument(8)).length);
-            assertEquals(7 * NativeEntityQuery.AABB_STRIDE, ((double[]) call.getArgument(9)).length);
-            assertEquals(7, ((boolean[]) call.getArgument(10)).length);
-            assertEquals(7, ((boolean[]) call.getArgument(11)).length);
+                    Arrays.copyOf(call.<int[]>getArgument(6), 7));
             return new int[] {f.ids[0]};
         })) {
             assertEquals(List.of(f.players.get(0)), NativeGoalQuerySupport.sortByDistance(
@@ -226,12 +244,16 @@ class NativeGoalQuerySupportTestSuite {
     private static MockedStatic<NativeEntityQuery> mockQuery(boolean available, Answer<int[]> answer) {
         MockedStatic<NativeEntityQuery> query = mockStatic(NativeEntityQuery.class);
         query.when(NativeEntityQuery::isAvailable).thenReturn(available);
-        query.when(() -> NativeEntityQuery.queryAll(
+        query.when(() -> NativeEntityQuery.queryInto(
                 anyDouble(), anyDouble(), anyDouble(), anyDouble(), anyDouble(), anyDouble(),
                 any(int[].class), any(int[].class), any(double[].class), any(double[].class),
-                any(boolean[].class), any(boolean[].class), isNull(int[].class),
-                any(NativeEntityQuery.PredicateKind.class), anyInt(), eq(true),
-                eq(0.0), eq(0.0), eq(0.0))).thenAnswer(answer);
+                any(boolean[].class), any(boolean[].class), anyInt(), isNull(int[].class),
+                any(NativeEntityQuery.PredicateKind.class), anyInt(), eq(true), eq(0),
+                eq(0.0), eq(0.0), eq(0.0), any(int[].class), any(double[].class))).thenAnswer(call -> {
+                    int[] result = answer.answer(call);
+                    System.arraycopy(result, 0, call.<int[]>getArgument(21), 0, result.length);
+                    return result.length;
+                });
         return query;
     }
 
@@ -308,12 +330,13 @@ class NativeGoalQuerySupportTestSuite {
             double[] aabbs = (double[]) args[9];
             boolean[] alive = (boolean[]) args[10];
             boolean[] spectator = (boolean[]) args[11];
-            assertEquals(count, actualIds.length);
-            assertEquals(count, typeIds.length);
-            assertEquals(count * NativeEntityQuery.POSITION_STRIDE, positions.length);
-            assertEquals(count * NativeEntityQuery.AABB_STRIDE, aabbs.length);
-            assertEquals(count, alive.length);
-            assertEquals(count, spectator.length);
+            assertEquals(count, (int) args[12]);
+            assertTrue(actualIds.length >= count);
+            assertTrue(typeIds.length >= count);
+            assertTrue(positions.length >= count * NativeEntityQuery.POSITION_STRIDE);
+            assertTrue(aabbs.length >= count * NativeEntityQuery.AABB_STRIDE);
+            assertTrue(alive.length >= count);
+            assertTrue(spectator.length >= count);
             List<String> expectedEvents = new ArrayList<>();
             for (int row = 0; row < count; ++row) {
                 int index = count - row - 1;

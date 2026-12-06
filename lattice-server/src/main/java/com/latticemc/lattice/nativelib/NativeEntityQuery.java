@@ -5,6 +5,7 @@ import java.util.Arrays;
 public final class NativeEntityQuery {
     public static final int POSITION_STRIDE = 3;
     public static final int AABB_STRIDE = 6;
+    private static volatile boolean countedNativeQueryUnavailable;
 
     private NativeEntityQuery() {}
 
@@ -170,6 +171,43 @@ public final class NativeEntityQuery {
         return count == outputIds.length ? outputIds : Arrays.copyOf(outputIds, count);
     }
 
+    /**
+     * Queries the populated prefix of reusable column arrays. Only the returned
+     * number of entries in outputIds is valid. No input or output is retained.
+     */
+    public static int queryInto(double queryMinX, double queryMinY, double queryMinZ,
+                                double queryMaxX, double queryMaxY, double queryMaxZ,
+                                int[] entityIds, int[] entityTypeIds,
+                                double[] positions, double[] aabbs,
+                                boolean[] alive, boolean[] spectator, int entityCount,
+                                int[] allowedTypeIds, PredicateKind predicateKind, int excludedEntityId,
+                                boolean sortByDistance, int maxResults,
+                                double refX, double refY, double refZ,
+                                int[] outputIds, double[] outputDistances) {
+        validateArrays(entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                predicateKind, sortByDistance, maxResults, outputIds, outputDistances);
+        if (entityCount == 0 || outputIds.length == 0) return 0;
+        if (LatticeNative.isLoaded()) {
+            if (!countedNativeQueryUnavailable) {
+                try {
+                    return nativeQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                            entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                            allowedTypeIds, predicateKind.nativeId, excludedEntityId, sortByDistance, maxResults,
+                            refX, refY, refZ, outputIds, outputDistances);
+                } catch (UnsatisfiedLinkError e) {
+                    countedNativeQueryUnavailable = true;
+                    LatticeNative.logFallbackOnce("entity_query_counted", e.getMessage());
+                }
+            }
+        } else {
+            LatticeNative.logFallbackOnce("entity_query", "native entity query unavailable");
+        }
+        return javaQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+                refX, refY, refZ, outputIds, outputDistances);
+    }
+
     public static int javaQuery(double queryMinX, double queryMinY, double queryMinZ,
                                 double queryMaxX, double queryMaxY, double queryMaxZ,
                                 int[] entityIds, int[] entityTypeIds,
@@ -183,12 +221,28 @@ public final class NativeEntityQuery {
                                 double refX, double refY, double refZ,
                                 int[] outputIds,
                                 double[] outputDistances) {
-        validateArrays(entityIds, entityTypeIds, positions, aabbs, alive, spectator,
+        final int entityCount = entityIds == null ? 0 : entityIds.length;
+        validateArrays(entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
                 predicateKind, sortByDistance, maxResults, outputIds, outputDistances);
+        return javaQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+                refX, refY, refZ, outputIds, outputDistances);
+    }
+
+    private static int javaQueryCounted(double queryMinX, double queryMinY, double queryMinZ,
+                                        double queryMaxX, double queryMaxY, double queryMaxZ,
+                                        int[] entityIds, int[] entityTypeIds,
+                                        double[] positions, double[] aabbs,
+                                        boolean[] alive, boolean[] spectator, int entityCount,
+                                        int[] allowedTypeIds, PredicateKind predicateKind, int excludedEntityId,
+                                        boolean sortByDistance, int maxResults,
+                                        double refX, double refY, double refZ,
+                                        int[] outputIds, double[] outputDistances) {
         int count = 0;
         final int limit = maxResults > 0 ? Math.min(maxResults, outputIds.length) : outputIds.length;
         if (limit == 0) return 0;
-        for (int i = 0; i < entityIds.length; ++i) {
+        for (int i = 0; i < entityCount; ++i) {
             if (!typeAllowed(entityTypeIds[i], allowedTypeIds)) continue;
             if (!predicateAllowed(entityIds[i], alive[i], spectator[i], predicateKind, excludedEntityId)) continue;
             int boxBase = i * AABB_STRIDE;
@@ -254,10 +308,10 @@ public final class NativeEntityQuery {
 
     private static void validateArrays(int[] entityIds, int[] entityTypeIds,
                                        double[] positions, double[] aabbs,
-                                       boolean[] alive, boolean[] spectator,
+                                       boolean[] alive, boolean[] spectator, int entityCount,
                                        PredicateKind predicateKind, boolean sortByDistance,
                                        int maxResults, int[] outputIds, double[] outputDistances) {
-        validateEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator,
+        validateEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
                 predicateKind, maxResults);
         if (outputIds == null) throw new IllegalArgumentException("null output ids");
         if (sortByDistance && outputDistances == null) {
@@ -273,14 +327,22 @@ public final class NativeEntityQuery {
                                               double[] positions, double[] aabbs,
                                               boolean[] alive, boolean[] spectator,
                                               PredicateKind predicateKind, int maxResults) {
+        validateEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator,
+                entityIds == null ? 0 : entityIds.length, predicateKind, maxResults);
+    }
+
+    private static void validateEntityColumns(int[] entityIds, int[] entityTypeIds,
+                                              double[] positions, double[] aabbs,
+                                              boolean[] alive, boolean[] spectator, int count,
+                                              PredicateKind predicateKind, int maxResults) {
         if (entityIds == null || entityTypeIds == null || positions == null || aabbs == null
                 || alive == null || spectator == null) {
             throw new IllegalArgumentException("null entity arrays");
         }
         if (predicateKind == null) throw new IllegalArgumentException("null predicate kind");
         if (maxResults < 0) throw new IllegalArgumentException("negative max results");
-        final int count = entityIds.length;
-        if (entityTypeIds.length < count || alive.length < count || spectator.length < count
+        if (count < 0) throw new IllegalArgumentException("negative entity count");
+        if (entityIds.length < count || entityTypeIds.length < count || alive.length < count || spectator.length < count
                 || positions.length < (long) count * POSITION_STRIDE
                 || aabbs.length < (long) count * AABB_STRIDE) {
             throw new IllegalArgumentException("entity arrays too short");
@@ -305,6 +367,14 @@ public final class NativeEntityQuery {
             case IS_ALIVE_NOT_SELF_NOT_SPEC -> alive && entityId != excludedEntityId && !spectator;
         };
     }
+
+    private static native int nativeQueryCounted(
+            double queryMinX, double queryMinY, double queryMinZ,
+            double queryMaxX, double queryMaxY, double queryMaxZ,
+            int[] entityIds, int[] entityTypeIds, double[] entityPositions, double[] entityBoundingBoxes,
+            boolean[] entityAlive, boolean[] entitySpectator, int entityCount,
+            int[] allowedTypeIds, int predicateKind, int excludedEntityId, boolean sortByDistance,
+            int maxResults, double refX, double refY, double refZ, int[] outputIds, double[] outputDistances);
 
     private static native int nativeQuery(
             double queryMinX, double queryMinY, double queryMinZ,

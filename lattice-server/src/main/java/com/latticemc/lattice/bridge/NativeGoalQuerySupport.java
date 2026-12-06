@@ -1,12 +1,11 @@
 package com.latticemc.lattice.bridge;
 
 import com.latticemc.lattice.nativelib.NativeEntityQuery;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.function.Predicate;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
@@ -19,6 +18,7 @@ import org.jspecify.annotations.Nullable;
 
 public final class NativeGoalQuerySupport {
     private static final int MIN_NATIVE_CANDIDATES = 8;
+    private static final ThreadLocal<Scratch> QUERY_SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     private NativeGoalQuerySupport() {}
 
@@ -45,40 +45,23 @@ public final class NativeGoalQuerySupport {
             return lattice$findNearestEntityFallback(level, source, candidates, targetingConditions, x, y, z);
         }
 
-        final Map<Integer, T> byId = new HashMap<>(candidates.size());
-        final Columns columns = new Columns(candidates.size());
-        int columnCount = 0;
-        for (int i = candidates.size() - 1; i >= 0; --i) {
-            final T entity = candidates.get(i);
-            final AABB box = entity.getBoundingBox();
-            byId.put(entity.getId(), entity);
-            columns.set(columnCount++,
-                    entity.getId(),
-                    BuiltInRegistries.ENTITY_TYPE.getId(entity.getType()),
-                    entity.getX(), entity.getY(), entity.getZ(),
-                    box.minX, box.minY, box.minZ,
-                    box.maxX, box.maxY, box.maxZ,
-                    entity.isAlive(),
-                    entity.isSpectator());
-        }
-
-        final int[] nearestIds = NativeEntityQuery.queryAll(
-                area.minX, area.minY, area.minZ,
-                area.maxX, area.maxY, area.maxZ,
-                columns.trimToSize(columnCount).entityIds, columns.entityTypeIds,
-                columns.positions, columns.aabbs, columns.alive, columns.spectator,
-                null,
-                source != null ? NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC : NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SPEC,
-                source != null ? source.getId() : -1,
-                true,
-                x, y, z);
-        for (int id : nearestIds) {
-            final T candidate = byId.get(id);
-            if (candidate != null && targetingConditions.test(level, source, candidate)) {
-                return candidate;
+        final Scratch scratch = acquireScratch();
+        try {
+            scratch.fill(candidates);
+            final int matches = scratch.query(area.minX, area.minY, area.minZ, area.maxX, area.maxY, area.maxZ,
+                    source != null ? NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC
+                            : NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SPEC,
+                    source != null ? source.getId() : -1, x, y, z);
+            for (int i = 0; i < matches; ++i) {
+                final T candidate = scratch.result(i);
+                if (candidate != null && targetingConditions.test(level, source, candidate)) {
+                    return candidate;
+                }
             }
+            return null;
+        } finally {
+            scratch.release();
         }
-        return null;
     }
 
     public static <T extends LivingEntity> List<T> sortByDistance(LivingEntity source,
@@ -93,41 +76,22 @@ public final class NativeGoalQuerySupport {
             return lattice$sortByDistanceFallback(candidates, x, y, z, filter);
         }
 
-        final Map<Integer, T> byId = new HashMap<>(candidates.size());
-        final Columns columns = new Columns(candidates.size());
-        int columnCount = 0;
-        for (int i = candidates.size() - 1; i >= 0; --i) {
-            final T entity = candidates.get(i);
-            final AABB box = entity.getBoundingBox();
-            byId.put(entity.getId(), entity);
-            columns.set(columnCount++,
-                    entity.getId(),
-                    BuiltInRegistries.ENTITY_TYPE.getId(entity.getType()),
-                    entity.getX(), entity.getY(), entity.getZ(),
-                    box.minX, box.minY, box.minZ,
-                    box.maxX, box.maxY, box.maxZ,
-                    entity.isAlive(),
-                    entity.isSpectator());
-        }
-
-        final int[] nearestIds = NativeEntityQuery.queryAll(
-                area.minX, area.minY, area.minZ,
-                area.maxX, area.maxY, area.maxZ,
-                columns.trimToSize(columnCount).entityIds, columns.entityTypeIds,
-                columns.positions, columns.aabbs, columns.alive, columns.spectator,
-                null,
-                predicateKind,
-                source.getId(),
-                true,
-                x, y, z);
-        final List<T> sorted = new ArrayList<>(nearestIds.length);
-        for (int id : nearestIds) {
-            final T candidate = byId.get(id);
-            if (candidate != null && filter.test(candidate)) {
-                sorted.add(candidate);
+        final Scratch scratch = acquireScratch();
+        try {
+            scratch.fill(candidates);
+            final int matches = scratch.query(area.minX, area.minY, area.minZ, area.maxX, area.maxY, area.maxZ,
+                    predicateKind, source.getId(), x, y, z);
+            final List<T> sorted = new ObjectArrayList<>(matches);
+            for (int i = 0; i < matches; ++i) {
+                final T candidate = scratch.result(i);
+                if (candidate != null && filter.test(candidate)) {
+                    sorted.add(candidate);
+                }
             }
+            return sorted;
+        } finally {
+            scratch.release();
         }
-        return sorted;
     }
 
     public static @Nullable Player findNearestPlayer(EntityGetter level,
@@ -141,59 +105,94 @@ public final class NativeGoalQuerySupport {
             return lattice$findNearestPlayerFallback(players, x, y, z, range, filter);
         }
 
-        final AABB area = AABB.ofSize(new net.minecraft.world.phys.Vec3(x, y, z), range * 2.0, range * 2.0, range * 2.0);
-        final Map<Integer, Player> byId = new HashMap<>(players.size());
-        final Columns columns = new Columns(players.size());
-        int columnCount = 0;
-        for (int i = players.size() - 1; i >= 0; --i) {
-            final Player player = players.get(i);
-            final AABB box = player.getBoundingBox();
-            byId.put(player.getId(), player);
-            columns.set(columnCount++,
-                    player.getId(),
-                    BuiltInRegistries.ENTITY_TYPE.getId(player.getType()),
-                    player.getX(), player.getY(), player.getZ(),
-                    box.minX, box.minY, box.minZ,
-                    box.maxX, box.maxY, box.maxZ,
-                    player.isAlive(),
-                    player.isSpectator());
-        }
-
-        final int[] nearestIds = NativeEntityQuery.queryAll(
-                area.minX, area.minY, area.minZ,
-                area.maxX, area.maxY, area.maxZ,
-                columns.trimToSize(columnCount).entityIds, columns.entityTypeIds,
-                columns.positions, columns.aabbs, columns.alive, columns.spectator,
-                null,
-                NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SPEC,
-                -1,
-                true,
-                x, y, z);
-        final double maxDistanceSq = range * range;
-        for (int id : nearestIds) {
-            final Player player = byId.get(id);
-            if (player != null && player.distanceToSqr(x, y, z) < maxDistanceSq && filter.test(player)) {
-                return player;
+        final Scratch scratch = acquireScratch();
+        try {
+            scratch.fill(players);
+            // Normalize the corners the same way as AABB.ofSize, including negative ranges.
+            final double halfSize = range * 2.0 / 2.0;
+            final int matches = scratch.query(
+                    Math.min(x - halfSize, x + halfSize), Math.min(y - halfSize, y + halfSize), Math.min(z - halfSize, z + halfSize),
+                    Math.max(x - halfSize, x + halfSize), Math.max(y - halfSize, y + halfSize), Math.max(z - halfSize, z + halfSize),
+                    NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SPEC, -1, x, y, z);
+            final double maxDistanceSq = range * range;
+            for (int i = 0; i < matches; ++i) {
+                final Player player = scratch.result(i);
+                if (player != null && player.distanceToSqr(x, y, z) < maxDistanceSq && filter.test(player)) {
+                    return player;
+                }
             }
+            return null;
+        } finally {
+            scratch.release();
         }
-        return null;
     }
 
-    private static final class Columns {
+    private static Scratch acquireScratch() {
+        Scratch scratch = QUERY_SCRATCH.get();
+        // A targeting predicate can reenter the query before the caller has consumed its results.
+        while (scratch.inUse) {
+            if (scratch.next == null) scratch.next = new Scratch();
+            scratch = scratch.next;
+        }
+        scratch.inUse = true;
+        return scratch;
+    }
+
+    private static final class Scratch {
+        private final Int2ObjectOpenHashMap<LivingEntity> byId = new Int2ObjectOpenHashMap<>();
+        private Scratch next;
+        private boolean inUse;
+        private int count;
         private int[] entityIds;
         private int[] entityTypeIds;
         private double[] positions;
         private double[] aabbs;
         private boolean[] alive;
         private boolean[] spectator;
+        private int[] outputIds;
+        private double[] outputDistances;
 
-        private Columns(int capacity) {
-            this.entityIds = new int[capacity];
-            this.entityTypeIds = new int[capacity];
-            this.positions = new double[capacity * NativeEntityQuery.POSITION_STRIDE];
-            this.aabbs = new double[capacity * NativeEntityQuery.AABB_STRIDE];
-            this.alive = new boolean[capacity];
-            this.spectator = new boolean[capacity];
+        private void fill(List<? extends LivingEntity> candidates) {
+            final int candidateCount = candidates.size();
+            if (this.entityIds == null || this.entityIds.length < candidateCount) {
+                final int capacity = Math.max(candidateCount, this.entityIds == null
+                        ? MIN_NATIVE_CANDIDATES : this.entityIds.length + (this.entityIds.length >> 1));
+                this.entityIds = new int[capacity];
+                this.entityTypeIds = new int[capacity];
+                this.positions = new double[capacity * NativeEntityQuery.POSITION_STRIDE];
+                this.aabbs = new double[capacity * NativeEntityQuery.AABB_STRIDE];
+                this.alive = new boolean[capacity];
+                this.spectator = new boolean[capacity];
+                this.outputIds = new int[capacity];
+                this.outputDistances = new double[capacity * 2];
+                this.byId.ensureCapacity(capacity);
+            }
+            for (int i = candidateCount - 1; i >= 0; --i) {
+                final LivingEntity entity = candidates.get(i);
+                final AABB box = entity.getBoundingBox();
+                this.byId.put(entity.getId(), entity);
+                this.set(this.count++, entity.getId(), BuiltInRegistries.ENTITY_TYPE.getId(entity.getType()),
+                        entity.getX(), entity.getY(), entity.getZ(),
+                        box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, entity.isAlive(), entity.isSpectator());
+            }
+        }
+
+        private int query(double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+                          NativeEntityQuery.PredicateKind predicateKind, int excludedId, double x, double y, double z) {
+            return NativeEntityQuery.queryInto(minX, minY, minZ, maxX, maxY, maxZ,
+                    this.entityIds, this.entityTypeIds, this.positions, this.aabbs, this.alive, this.spectator, this.count,
+                    null, predicateKind, excludedId, true, 0, x, y, z, this.outputIds, this.outputDistances);
+        }
+
+        @SuppressWarnings("unchecked")
+        private <T extends LivingEntity> @Nullable T result(int index) {
+            return (T) this.byId.get(this.outputIds[index]);
+        }
+
+        private void release() {
+            this.byId.clear();
+            this.count = 0;
+            this.inUse = false;
         }
 
         private void set(int index, int id, int typeId,
@@ -218,16 +217,6 @@ public final class NativeGoalQuerySupport {
             this.spectator[index] = isSpectator;
         }
 
-        private Columns trimToSize(int count) {
-            if (count == this.entityIds.length) return this;
-            this.entityIds = Arrays.copyOf(this.entityIds, count);
-            this.entityTypeIds = Arrays.copyOf(this.entityTypeIds, count);
-            this.positions = Arrays.copyOf(this.positions, count * NativeEntityQuery.POSITION_STRIDE);
-            this.aabbs = Arrays.copyOf(this.aabbs, count * NativeEntityQuery.AABB_STRIDE);
-            this.alive = Arrays.copyOf(this.alive, count);
-            this.spectator = Arrays.copyOf(this.spectator, count);
-            return this;
-        }
     }
 
     private static <T extends LivingEntity> @Nullable T lattice$findNearestEntityFallback(ServerLevel level,

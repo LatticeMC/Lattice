@@ -9,7 +9,7 @@
 namespace ve = lattice::world::entity;
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQuery(
+Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQueryCounted(
         JNIEnv* env, jclass /*cls*/,
         jdouble queryMinX, jdouble queryMinY, jdouble queryMinZ,
         jdouble queryMaxX, jdouble queryMaxY, jdouble queryMaxZ,
@@ -19,6 +19,7 @@ Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQuery(
         jdoubleArray jEntityAabbs,
         jbooleanArray jEntityAlive,
         jbooleanArray jEntitySpectator,
+        jint entity_count,
         jintArray jAllowedTypeIds,
         jint predicateKind,
         jint excludedEntityId,
@@ -41,10 +42,13 @@ Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQuery(
         return 0;
     }
 
-    const jsize entity_count = env->GetArrayLength(jEntityIds);
-    if (entity_count < 0) return 0;
+    if (entity_count < 0) {
+        lattice::jni::throw_illegal_arg(env, "lattice entity-query: negative entity count");
+        return 0;
+    }
     const auto ec = static_cast<std::size_t>(entity_count);
-    if (env->GetArrayLength(jEntityTypeIds) < entity_count ||
+    if (env->GetArrayLength(jEntityIds) < entity_count ||
+        env->GetArrayLength(jEntityTypeIds) < entity_count ||
         env->GetArrayLength(jEntityAlive) < entity_count ||
         env->GetArrayLength(jEntitySpectator) < entity_count ||
         env->GetArrayLength(jEntityPositions) < static_cast<jlong>(ec) * static_cast<jlong>(ve::kEntityPositionStride) ||
@@ -119,4 +123,24 @@ Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQuery(
     entity_spectator.release_ro();
     if (jAllowedTypeIds) allowed_type_ids.release_ro();
     return static_cast<jint>(count);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQuery(
+        JNIEnv* env, jclass cls,
+        jdouble queryMinX, jdouble queryMinY, jdouble queryMinZ,
+        jdouble queryMaxX, jdouble queryMaxY, jdouble queryMaxZ,
+        jintArray jEntityIds, jintArray jEntityTypeIds,
+        jdoubleArray jEntityPositions, jdoubleArray jEntityAabbs,
+        jbooleanArray jEntityAlive, jbooleanArray jEntitySpectator,
+        jintArray jAllowedTypeIds, jint predicateKind, jint excludedEntityId,
+        jboolean sortByDistance, jint maxResults,
+        jdouble refX, jdouble refY, jdouble refZ,
+        jintArray jOutputIds, jdoubleArray jOutputDistances) {
+    const jsize count = jEntityIds ? env->GetArrayLength(jEntityIds) : 0;
+    return Java_com_latticemc_lattice_nativelib_NativeEntityQuery_nativeQueryCounted(
+        env, cls, queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+        jEntityIds, jEntityTypeIds, jEntityPositions, jEntityAabbs, jEntityAlive, jEntitySpectator, count,
+        jAllowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+        refX, refY, refZ, jOutputIds, jOutputDistances);
 }

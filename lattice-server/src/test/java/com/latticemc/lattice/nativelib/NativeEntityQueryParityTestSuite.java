@@ -12,6 +12,44 @@ import org.mockito.Mockito;
 
 class NativeEntityQueryParityTestSuite {
     @Test
+    void countedQueryIgnoresStaleRowsAndPreservesDuplicateMatchesAndPredicates() {
+        assertTrue(NativeEntityQuery.isAvailable(), LatticeNative.failureReason());
+        Method nativeCounted = Arrays.stream(NativeEntityQuery.class.getDeclaredMethods())
+                .filter(method -> method.getName().equals("nativeQueryCounted")).findFirst().orElseThrow();
+        nativeCounted.setAccessible(true);
+        int[] ids = {7, 9, 9, 10, 11, 12, 13};
+        int[] types = new int[ids.length];
+        double[] positions = {0, 0, 0, 2, 0, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0};
+        double[] boxes = new double[ids.length * 6];
+        boolean[] alive = {true, true, true, false, true, true, true};
+        boolean[] spectator = {false, false, false, false, true, false, false};
+        var kind = NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC;
+        int[] output = new int[8];
+        double[] distances = new double[16];
+        for (int count : new int[] {6, 2, 1, 0}) {
+            int[] expected = switch (count) {
+                case 6 -> new int[] {9, 9, 12};
+                case 2 -> new int[] {9};
+                default -> new int[0];
+            };
+            Arrays.fill(output, -1);
+            assertEquals(expected.length, assertDoesNotThrow(() -> (Integer) nativeCounted.invoke(null,
+                    0., 0., 0., 0., 0., 0., ids, types, positions, boxes, alive, spectator, count,
+                    null, kind.ordinal(), 7, true, 0, 0., 0., 0., output, distances)));
+            assertArrayEquals(expected, Arrays.copyOf(output, expected.length));
+            assertEquals(-1, output[expected.length]);
+            try (MockedStatic<LatticeNative> unavailable = Mockito.mockStatic(LatticeNative.class)) {
+                Arrays.fill(output, -1);
+                assertEquals(expected.length, NativeEntityQuery.queryInto(0, 0, 0, 0, 0, 0,
+                        ids, types, positions, boxes, alive, spectator, count, null, kind, 7, true, 0,
+                        0, 0, 0, output, distances));
+                assertArrayEquals(expected, Arrays.copyOf(output, expected.length));
+                assertEquals(-1, output[expected.length]);
+            }
+        }
+    }
+
+    @Test
     void unsortedLimitIsIndependentOfOutputCapacity() throws Exception {
         assertTrue(NativeEntityQuery.isAvailable(), LatticeNative.failureReason());
         for (int max : new int[] {0, 1, 2, 8}) {
