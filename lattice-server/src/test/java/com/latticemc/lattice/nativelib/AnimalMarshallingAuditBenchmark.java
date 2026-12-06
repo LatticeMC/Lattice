@@ -1,6 +1,7 @@
 package com.latticemc.lattice.nativelib;
 
 import com.sun.management.ThreadMXBean;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -8,6 +9,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.function.LongSupplier;
 
 /**
  * Isolates snapshot/column marshalling plus the same native query. This is not
@@ -26,6 +28,31 @@ public final class AnimalMarshallingAuditBenchmark {
 
     private record Fixture(Candidate[] candidates, int matches, int[] expected, long checksum) {}
     private record Sample(long nanos, long bytes, long checksum) {}
+    private record Columns(int[] ids, int[] types, double[] positions, double[] boxes,
+                           boolean[] alive, boolean[] spectator) {
+        Columns(int count) {
+            this(new int[count], new int[count], new double[count * NativeEntityQuery.POSITION_STRIDE],
+                    new double[count * NativeEntityQuery.AABB_STRIDE], new boolean[count], new boolean[count]);
+        }
+
+        void set(int index, Candidate candidate) {
+            ids[index] = candidate.id();
+            types[index] = 1;
+            int p = index * NativeEntityQuery.POSITION_STRIDE;
+            positions[p] = candidate.x();
+            positions[p + 1] = candidate.y();
+            positions[p + 2] = candidate.z();
+            int b = index * NativeEntityQuery.AABB_STRIDE;
+            boxes[b] = candidate.x() - 0.5;
+            boxes[b + 1] = candidate.y() - 0.5;
+            boxes[b + 2] = candidate.z() - 0.5;
+            boxes[b + 3] = candidate.x() + 0.5;
+            boxes[b + 4] = candidate.y() + 0.5;
+            boxes[b + 5] = candidate.z() + 0.5;
+            alive[index] = candidate.alive();
+            spectator[index] = candidate.spectator();
+        }
+    }
 
     public static void main(String[] args) {
         Locale.setDefault(Locale.ROOT);
@@ -45,29 +72,34 @@ public final class AnimalMarshallingAuditBenchmark {
                 Fixture fixture = fixture(count, percent);
                 validateResult(fixture, false);
                 validateResult(fixture, true);
+                var scratch = new Scratch(fixture.matches());
+                scratch.validate(fixture);
+                LongSupplier[] arms = {() -> batch(fixture, false, rounds), () -> batch(fixture, true, rounds),
+                        () -> scratch.batch(fixture, rounds)};
+                String[] names = {"snapshot", "columns", "reused-columns"};
                 for (int i = 0; i < warmup; ++i) {
-                    batch(fixture, i % 2 == 0, rounds);
-                    batch(fixture, i % 2 != 0, rounds);
+                    for (int arm = 0; arm < arms.length; ++arm) arms[(i + arm) % arms.length].getAsLong();
                 }
-                Sample[][] measured = new Sample[2][samples];
+                Sample[][] measured = new Sample[arms.length][samples];
                 for (int i = 0; i < samples; ++i) {
-                    int first = i % 2;
-                    measured[first][i] = measure(fixture, first == 1, rounds, allocations, threadId);
-                    measured[1 - first][i] = measure(fixture, first != 1, rounds, allocations, threadId);
+                    for (int position = 0; position < arms.length; ++position) {
+                        int arm = (i + position) % arms.length;
+                        measured[arm][i] = measure(arms[arm], allocations, threadId);
+                    }
                 }
-                for (int arm = 0; arm < 2; ++arm) {
+                for (int arm = 0; arm < arms.length; ++arm) {
                     for (int i = 0; i < samples; ++i) {
                         Sample sample = measured[arm][i];
                         System.out.printf("sample,%d,%d,%d,%s,%s,%d,%d,%d,%d,%d%n",
                                 count, percent, fixture.matches(), fixture.matches() >= 8,
-                                arm == 0 ? "snapshot" : "columns", i, rounds,
+                                names[arm], i, rounds,
                                 sample.nanos(), sample.bytes(), sample.checksum());
                     }
                 }
                 ++cases;
             }
         }
-        System.out.printf("completed,cases=%d,samples=%d,parity=passed%n", cases, cases * samples * 2);
+        System.out.printf("completed,cases=%d,samples=%d,parity=passed%n", cases, cases * samples * 3);
     }
 
     private static int positive(String name) {
@@ -95,11 +127,10 @@ public final class AnimalMarshallingAuditBenchmark {
         return new Fixture(candidates, matches, expected, checksum);
     }
 
-    private static Sample measure(Fixture fixture, boolean columns, int rounds,
-                                  ThreadMXBean allocations, long threadId) {
+    private static Sample measure(LongSupplier batch, ThreadMXBean allocations, long threadId) {
         long beforeBytes = allocations.getThreadAllocatedBytes(threadId);
         long start = System.nanoTime();
-        long checksum = batch(fixture, columns, rounds);
+        long checksum = batch.getAsLong();
         long nanos = System.nanoTime() - start;
         long bytes = allocations.getThreadAllocatedBytes(threadId) - beforeBytes;
         if (nanos <= 0 || bytes < 0) throw new IllegalStateException("invalid measurement");
@@ -144,34 +175,71 @@ public final class AnimalMarshallingAuditBenchmark {
             return NativeEntityQuery.queryAll(-1, -1, -1, 16, 16, 16, snapshots, null,
                     NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC, -1, true, 0, 0, 0);
         }
-        int count = fixture.matches();
-        int[] ids = new int[count], types = new int[count];
-        double[] positions = new double[count * NativeEntityQuery.POSITION_STRIDE];
-        double[] boxes = new double[count * NativeEntityQuery.AABB_STRIDE];
-        boolean[] alive = new boolean[count], spectator = new boolean[count];
+        Columns packed = new Columns(fixture.matches());
         int index = 0;
         for (Candidate c : fixture.candidates()) {
             if (!c.matches()) continue;
             byId.put(c.id(), c);
-            ids[index] = c.id();
-            types[index] = 1;
-            int p = index * NativeEntityQuery.POSITION_STRIDE;
-            positions[p] = c.x();
-            positions[p + 1] = c.y();
-            positions[p + 2] = c.z();
-            int b = index * NativeEntityQuery.AABB_STRIDE;
-            boxes[b] = c.x() - 0.5;
-            boxes[b + 1] = c.y() - 0.5;
-            boxes[b + 2] = c.z() - 0.5;
-            boxes[b + 3] = c.x() + 0.5;
-            boxes[b + 4] = c.y() + 0.5;
-            boxes[b + 5] = c.z() + 0.5;
-            alive[index] = c.alive();
-            spectator[index] = c.spectator();
-            ++index;
+            packed.set(index++, c);
         }
         return NativeEntityQuery.queryAll(-1, -1, -1, 16, 16, 16,
-                ids, types, positions, boxes, alive, spectator, null,
+                packed.ids, packed.types, packed.positions, packed.boxes, packed.alive, packed.spectator, null,
                 NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC, -1, true, 0, 0, 0);
+    }
+
+    private static final class Scratch {
+        private final Columns packed;
+        private final Int2ObjectOpenHashMap<Candidate> byId;
+        private final int[] output;
+        private final double[] distances;
+
+        private Scratch(int capacity) {
+            this.packed = new Columns(capacity);
+            this.byId = new Int2ObjectOpenHashMap<>(capacity);
+            this.output = new int[capacity];
+            this.distances = new double[capacity * 2];
+        }
+
+        private int query(Fixture fixture) {
+            int count = 0;
+            for (Candidate c : fixture.candidates()) {
+                if (!c.matches()) continue;
+                this.byId.put(c.id(), c);
+                this.packed.set(count++, c);
+            }
+            return NativeEntityQuery.queryInto(-1, -1, -1, 16, 16, 16,
+                    this.packed.ids, this.packed.types, this.packed.positions, this.packed.boxes,
+                    this.packed.alive, this.packed.spectator, count, null,
+                    NativeEntityQuery.PredicateKind.IS_ALIVE_NOT_SELF_NOT_SPEC, -1, true, 0, 0, 0, 0,
+                    this.output, this.distances);
+        }
+
+        private long batch(Fixture fixture, int rounds) {
+            long total = 0;
+            for (int i = 0; i < rounds; ++i) {
+                int count = this.query(fixture);
+                long checksum = 1;
+                for (int j = 0; j < count; ++j) checksum = checksum * 31 + this.byId.get(this.output[j]).id();
+                this.byId.clear();
+                total += checksum;
+            }
+            if (total != fixture.checksum() * rounds) throw new IllegalStateException("reused batch checksum mismatch");
+            sink = total;
+            return total;
+        }
+
+        private void validate(Fixture fixture) {
+            int count = this.query(fixture);
+            if (!Arrays.equals(fixture.expected(), Arrays.copyOf(this.output, count))) {
+                throw new IllegalStateException("reused ordered result mismatch");
+            }
+            for (int i = 0; i < count; ++i) {
+                int id = this.output[i];
+                if (this.byId.get(id) != fixture.candidates()[id - 1000]) {
+                    throw new IllegalStateException("reused candidate identity mismatch");
+                }
+            }
+            this.byId.clear();
+        }
     }
 }
