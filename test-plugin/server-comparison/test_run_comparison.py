@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("comparison", Path(__file__).with_name("run_comparison.py"))
 COMPARISON = importlib.util.module_from_spec(SPEC)
@@ -11,6 +12,22 @@ SPEC.loader.exec_module(COMPARISON)
 
 
 class AcceptanceGatesTest(unittest.TestCase):
+    def test_jfr_controls_target_the_server_and_require_a_recording(self):
+        java = Path("jdk/bin/java.exe")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(COMPARISON.subprocess, "run") as run:
+            directory = Path(tmp)
+            server = type("Server", (), {"pid": 1234})()
+            COMPARISON.record_allocation(java, server, directory, "stable", start=True)
+            args = run.call_args.args[0]
+            self.assertEqual([str(java.with_name("jcmd.exe")), "1234", "JFR.start"], args[:3])
+            self.assertIn("jdk.ObjectAllocationInNewTLAB#enabled=true", args)
+            self.assertIn("jdk.ObjectAllocationOutsideTLAB#enabled=true", args)
+            self.assertTrue(run.call_args.kwargs["check"])
+
+            with self.assertRaisesRegex(RuntimeError, "recording missing"):
+                COMPARISON.record_allocation(java, server, directory, "stable", start=False)
+            self.assertEqual(["JFR.stop", "name=allocation", "filename=stable.jfr"], run.call_args.args[0][2:])
+
     def bots(self):
         return dict(success=True, stopRequested=True, requestedBots=16, bots=[
             dict(name=f"CompareBot{i}", connectedAtCompletion=True, latestCoordinates=list(COMPARISON.bot_target(i)))

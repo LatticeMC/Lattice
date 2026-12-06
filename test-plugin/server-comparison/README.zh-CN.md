@@ -25,3 +25,5 @@ RCON 可以在服务器 tick 与世界 tick 的不同阶段执行。村民和装
 Leaf 的村民 Brain 在 DAB=false 时仍按 activatedPriority 取模，而该字段构造初始值来自 `performance.dab.max-tick-freq`。玩家激活扫描外的实体可能保留默认 20。主比较额外将此值设为 1，并在每个窗口前后只读核验 Leaf 2000 村民全部 priority=1、other/unsupported=0；Lattice 没有此门控字段，要求 unsupported=2000。此前 formal-campaign 的整批数据因未对齐该隐式频率已作废保留，不能引用其 Leaf 性能比率。年龄推进、POI 工作记忆通过不能代替 Brain 频率证明。
 
 纯门槛回放：`python -m unittest discover -s test-plugin/server-comparison -p test_run_comparison.py`；Java Mock 测试在 `:test-plugin:test`。正式性能阶段不并行编译或跑其他服务，也不加载高开销 census javaagent。
+
+JFR 诊断使用 `run --campaign <冻结目录> --batch <新目录名> --orders AB --allocation-profile`。每个 JVM 的 stable 和 churn 单独记录。两个窗口仍执行负载验收，诊断批次不生成正式 `summary.json`。在同一目录运行 `python test-plugin/server-comparison/report_allocations.py <诊断批次目录>`，读取冻结 JDK 的 JFR 工具并生成主线程分配栈表和执行采样计数。TLAB refill 权重用于定位热点，正式分配量仍以相同窗口的 JVM 累计计数器为准。

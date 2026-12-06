@@ -306,6 +306,20 @@ def measure(directory, command, mode, protocol, bots, variant):
     return result
 
 
+def record_allocation(java, server, directory, mode, start):
+    if start:
+        args = ["JFR.start", "name=allocation", "settings=profile", "disk=true",
+                "jdk.ObjectAllocationInNewTLAB#enabled=true",
+                "jdk.ObjectAllocationOutsideTLAB#enabled=true", "jdk.ExecutionSample#enabled=true"]
+    else:
+        args = ["JFR.stop", "name=allocation", f"filename={mode}.jfr"]
+    with (directory / f"{mode}-jfr-{'start' if start else 'stop'}.log").open("xb") as log:
+        subprocess.run([str(java.with_name("jcmd.exe")), str(server.pid), *args], cwd=directory,
+                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=30)
+    if not start and not (directory / f"{mode}.jfr").is_file():
+        raise RuntimeError(f"JFR recording missing for {mode}")
+
+
 def run_one(campaign, batch, block, variant, protocol, java, cp):
     verify_inputs(campaign)
     directory = batch / f"block-{block:02}-{variant}"
@@ -401,7 +415,11 @@ def run_one(campaign, batch, block, variant, protocol, java, cp):
                     raise RuntimeError("预热失败")
                 time.sleep(2)
             for mode in ("stable", "churn"):
+                if protocol.get("allocationProfile"):
+                    record_allocation(java, server, directory, mode, start=True)
                 result["phases"][mode] = measure(directory, command, mode, protocol, bots, variant)
+                if protocol.get("allocationProfile"):
+                    record_allocation(java, server, directory, mode, start=False)
             (directory / "bots-stop.request").touch(exist_ok=False)
             bots.wait(timeout=30)
             bot_result = json.loads((directory / "bots-result.json").read_text(encoding="utf-8"))
@@ -509,6 +527,7 @@ def main():
     run_parser.add_argument("--warmup-ticks", type=int, default=600)
     run_parser.add_argument("--settle-ticks", type=int, default=200)
     run_parser.add_argument("--measurement-ticks", type=int, default=400)
+    run_parser.add_argument("--allocation-profile", action="store_true")
     args = parser.parse_args()
     if args.action == "freeze":
         freeze(args)
@@ -517,6 +536,8 @@ def main():
         batch = checked_new(campaign / args.batch)
         if batch.parent != campaign or any(not order or set(order) - set("ABC") for order in args.orders):
             raise ValueError("batch必须是单个目录名，order仅含ABC")
+        if args.allocation_profile and args.orders != ["AB"]:
+            parser.error("--allocation-profile requires --orders AB")
         if args.warmup_ticks < 0 or args.settle_ticks < 0 or not 20 <= args.measurement_ticks <= 72000:
             raise ValueError("无效tick协议")
         java, cp = verify_inputs(campaign)
@@ -525,11 +546,14 @@ def main():
             measurementTicks=args.measurement_ticks, runnerSha256=sha(Path(__file__)),
             primary="mainThreadCpuNs per tick", regressionThreshold=1.02,
             secondary="process CPU, MSPT tails, main-thread allocation, GC; report both modes independently")
+        if args.allocation_profile:
+            protocol["allocationProfile"] = True
         save(batch / "protocol.json", protocol)
         for block, order in enumerate(args.orders, 1):
             for variant in order:
                 run_one(campaign, batch, block, variant, protocol, java, cp)
-        summarize(batch)
+        if not args.allocation_profile:
+            summarize(batch)
 
 
 if __name__ == "__main__":
