@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 02:42:00 +0800
+Subject: [PATCH] Rebuild active Brain groups from matching activity bits
+
+Intersect the registry's active mask with each priority's populated entries.
+Use the same ordered groups for behavior starts and native plan construction.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -612,7 +612,7 @@
+         if (!this.latticeMemoryMapEscaped) {
+             NativeEligibilityPlan nativePlan = this.latticeNativeEligibilityPlan;
+             if (nativePlan == null) {
+-                nativePlan = this.latticeBuildNativeEligibilityPlan();
++                nativePlan = this.latticeBuildNativeEligibilityPlan(activeBehaviorGroups);
+             }
+             if (nativePlan.enabled()) {
+                 this.startBehaviorsWithNativeEligibility(level, entity, gameTime, activeBehaviorGroups, nativePlan);
+@@ -705,25 +705,25 @@
+ 
+     private BehaviorControlArraySet<? super E>[] activeBehaviorGroups() {
+         ActivityBitSet activeActivities = (ActivityBitSet)this.activeActivities;
+-        if (this.activeBehaviorGroups == EMPTY_BEHAVIOR_GROUPS || activeActivities.consumeDirty()) {
+-            ObjectArrayList<BehaviorControlArraySet<? super E>> active = new ObjectArrayList<>();
+-            int activeBits = activeActivities.bits();
+-            for (Map<Activity, Set<BehaviorControl<? super E>>> activities : this.behaviorPriorityGroups()) {
+-                ActivityArrayMap<Set<BehaviorControl<? super E>>> activityMap = (ActivityArrayMap<Set<BehaviorControl<? super E>>>)activities;
+-                for (int activityId = 0; activityId < ActivityRegistryIndex.SIZE; activityId++) {
+-                    if ((activeBits & 1 << activityId) == 0) {
+-                        continue;
+-                    }
+-                    Set<BehaviorControl<? super E>> set = activityMap.getValue(activityId);
+-                    if (set != null) {
+-                        active.add((BehaviorControlArraySet<? super E>)set);
+-                    }
+-                }
+-            }
+-            this.activeBehaviorGroups = active.toArray(new BehaviorControlArraySet[0]);
+-            this.latticeNativeEligibilityPlan = null;
++        if (activeActivities.consumeDirty() || this.activeBehaviorGroups == EMPTY_BEHAVIOR_GROUPS) {
++            this.rebuildActiveBehaviorGroups(activeActivities.bits());
+         }
+         return this.activeBehaviorGroups;
++    }
++
++    private void rebuildActiveBehaviorGroups(int activeBits) {
++        ObjectArrayList<BehaviorControlArraySet<? super E>> active = new ObjectArrayList<>();
++        int registeredActiveBits = activeBits & (-1 >>> (Integer.SIZE - ActivityRegistryIndex.SIZE));
++        for (Map<Activity, Set<BehaviorControl<? super E>>> activities : this.behaviorPriorityGroups()) {
++            ActivityArrayMap<Set<BehaviorControl<? super E>>> activityMap = (ActivityArrayMap<Set<BehaviorControl<? super E>>>)activities;
++            // The least-significant bit gives the same ascending activity order as the registry scan.
++            for (int remaining = registeredActiveBits & activityMap.activityMask(); remaining != 0; remaining &= remaining - 1) {
++                int activityId = Integer.numberOfTrailingZeros(remaining);
++                active.add((BehaviorControlArraySet<? super E>)activityMap.getValue(activityId));
++            }
++        }
++        this.activeBehaviorGroups = active.toArray(new BehaviorControlArraySet[active.size()]);
++        this.latticeNativeEligibilityPlan = null;
+     }
+ 
+     private boolean activityRequirementsAreMet(Activity activity) {
+@@ -742,8 +742,8 @@
+         }
+     }
+ 
+-    private NativeEligibilityPlan latticeBuildNativeEligibilityPlan() {
+-        NativeEligibilityPlan plan = NativeEligibilityPlan.build(this.activeBehaviorGroups(), this.memories);
++    private NativeEligibilityPlan latticeBuildNativeEligibilityPlan(BehaviorControlArraySet<? super E>[] activeBehaviorGroups) {
++        NativeEligibilityPlan plan = NativeEligibilityPlan.build(activeBehaviorGroups, this.memories);
+         this.latticeNativeEligibilityPlan = plan;
+         return plan;
+     }

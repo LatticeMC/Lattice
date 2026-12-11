@@ -37,6 +37,10 @@ public final class ActivityArrayMap<V> extends AbstractMap<Activity, V> {
         return index < 0 ? null : (V) this.values[index];
     }
 
+    public int activityMask() {
+        return this.bits;
+    }
+
     public V valueAt(int index) {
         if (index < 0 || index >= this.size) {
             throw new IndexOutOfBoundsException(index);

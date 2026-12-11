@@ -72,6 +72,46 @@ class BrainOptimizedCollectionTestSuite {
     }
 
     @Test
+    void startsMatchingActivityGroupsInPriorityAndRegistryOrder() {
+        ServerLevel level = mock(ServerLevel.class);
+        LivingEntity entity = mock(LivingEntity.class);
+        Brain<LivingEntity> brain = new Brain<>(List.of(), List.of(), ImmutableList.of(), () -> null);
+        List<String> attempts = new ArrayList<>();
+
+        brain.addActivity(Activity.WORK, ImmutableList.of(
+            Pair.of(2, recordStartAttempt(attempts, "late work")),
+            Pair.of(1, recordStartAttempt(attempts, "first work")),
+            Pair.of(1, recordStartAttempt(attempts, "second work"))
+        ));
+        brain.addActivity(Activity.IDLE, ImmutableList.of(Pair.of(1, recordStartAttempt(attempts, "idle"))));
+        brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, recordStartAttempt(attempts, "core"))));
+        brain.addActivity(Activity.PLAY, ImmutableList.of(Pair.of(0, recordStartAttempt(attempts, "inactive"))));
+        Set<Activity> active = brain.getActiveActivities();
+        active.add(Activity.WORK);
+        active.add(Activity.CORE);
+        active.add(Activity.IDLE);
+
+        brain.tick(level, entity);
+        assertEquals(List.of("core", "idle", "first work", "second work", "late work"), attempts);
+
+        attempts.clear();
+        active.remove(Activity.IDLE);
+        active.add(Activity.REST);
+        brain.tick(level, entity);
+        assertEquals(List.of("core", "first work", "second work", "late work"), attempts);
+    }
+
+    private static BehaviorControl<LivingEntity> recordStartAttempt(List<String> attempts, String name) {
+        return new OneShot<>() {
+            @Override
+            public boolean trigger(ServerLevel level, LivingEntity entity, long gameTime) {
+                attempts.add(name);
+                return false;
+            }
+        };
+    }
+
+    @Test
     void rebuildsEligibilityPlanBeforeUsingBehaviorsFromANewActivity() {
         LiveContext context = liveContext();
         List<LiveBehavior> idleBehaviors = liveBehaviors(256, MemoryStatus.VALUE_ABSENT);
