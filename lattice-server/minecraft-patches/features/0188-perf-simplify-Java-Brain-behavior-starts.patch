@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 19:09:45 +0800
+Subject: [PATCH] Simplify Java Brain behavior starts
+
+Skip native eligibility bookkeeping in the Java-only loop. Continue to
+observe live behavior status and use the same start and running count.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -570,16 +570,32 @@
+         long gameTime = level.getGameTime();
+         BehaviorControlArraySet<? super E>[] activeBehaviorGroups = this.activeBehaviorGroups();
+         NativeEligibilityPlan nativePlan = this.latticeNativeEligibilityPlan();
++        if (nativePlan.enabled()) {
++            this.startBehaviorsWithNativeEligibility(level, entity, gameTime, activeBehaviorGroups, nativePlan);
++            return;
++        }
++
++        // Lattice - Leaf: iterate a cached array of active behavior groups
++        for (BehaviorControlArraySet<? super E> behaviors : activeBehaviorGroups) {
++            BehaviorControl<? super E>[] raw = behaviors.raw();
++            for (int behaviorIndex = 0; behaviorIndex < behaviors.size(); behaviorIndex++) {
++                BehaviorControl<? super E> behavior = raw[behaviorIndex];
++                if (behavior.getStatus() == Behavior.Status.STOPPED && behavior.tryStart(level, entity, gameTime)) {
++                    behaviors.incrementRunning();
++                }
++            }
++        }
++    }
++
++    private void startBehaviorsWithNativeEligibility(
++        ServerLevel level, E entity, long gameTime, BehaviorControlArraySet<? super E>[] activeBehaviorGroups, NativeEligibilityPlan nativePlan
++    ) {
++        nativePlan.refreshMemoryBits(this.memories);
+         long snapshotVersion = this.latticeMemoryVersion;
+-        if (nativePlan.enabled()) {
+-            nativePlan.refreshMemoryBits(this.memories);
+-            snapshotVersion = this.latticeMemoryVersion;
+-            NativeBrainEligibility.evaluatePreparedPackedInto(nativePlan.batch(), nativePlan.output());
+-        }
++        NativeBrainEligibility.evaluatePreparedPackedInto(nativePlan.batch(), nativePlan.output());
+         int flattenedBehavior = 0;
+-        boolean snapshotValid = nativePlan.enabled();
+-
+-        // Lattice start - Leaf: iterate a cached array of active behavior groups
++        boolean snapshotValid = true;
++
+         for (BehaviorControlArraySet<? super E> behaviors : activeBehaviorGroups) {
+             BehaviorControl<? super E>[] raw = behaviors.raw();
+             for (int behaviorIndex = 0; behaviorIndex < behaviors.size(); behaviorIndex++) {
+@@ -587,7 +603,8 @@
+                 if (behavior.getStatus() == Behavior.Status.STOPPED) {
+                     int nativeIndex = nativePlan.nativeIndexAt(flattenedBehavior);
+                     boolean started;
+-                    if (nativeIndex >= 0 && snapshotValid && this.latticeMemoryVersion == snapshotVersion) {
++                    if (nativeIndex >= 0 && snapshotValid
++                        && this.latticeMemoryVersion == snapshotVersion && this.latticeMemoryConditionCacheable()) {
+                         if ((nativePlan.output()[nativeIndex >>> 6] & (1L << (nativeIndex & 63))) == 0L) {
+                             flattenedBehavior++;
+                             continue;
+@@ -606,7 +623,6 @@
+                 flattenedBehavior++;
+             }
+         }
+-        // Lattice end - Leaf: iterate a cached array of active behavior groups
+     }
+ 
+     private void tickEachRunningBehavior(ServerLevel level, E entity) {

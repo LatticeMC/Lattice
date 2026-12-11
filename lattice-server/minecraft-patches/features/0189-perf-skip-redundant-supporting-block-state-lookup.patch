@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 19:18:04 +0800
+Subject: [PATCH] Skip redundant supporting block state tag checks
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1507,11 +1507,19 @@
+         if (this.mainSupportingBlockPos.isPresent() && this.level().getChunkIfLoadedImmediately(this.mainSupportingBlockPos.get()) != null) { // Paper - ensure no loads
+             BlockPos blockPos = this.mainSupportingBlockPos.get();
+             if (!(yOffset > 1.0E-5F)) {
+                 return blockPos;
+             } else {
+                 BlockState blockState = this.level().getBlockState(blockPos);
++                // Lattice - Block subclasses can override the holder lookup used by tag checks.
++                if (blockPos.getClass() == BlockPos.class
++                    && blockState != null
++                    && blockState.getClass() == BlockState.class
++                    && Mth.floor(this.position.y - yOffset) == blockPos.getY()
++                    && blockState.getBlock().getClass() == Block.class) {
++                    return blockPos;
++                }
+                 return (!(yOffset <= 0.5) || !blockState.is(BlockTags.FENCES))
+                         && !blockState.is(BlockTags.WALLS)
+                         && !(blockState.getBlock() instanceof FenceGateBlock)
+                     ? blockPos.atY(Mth.floor(this.position.y - yOffset))
+                     : blockPos;

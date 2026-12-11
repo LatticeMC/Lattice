@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 19:15:09 +0800
+Subject: [PATCH] Skip empty inside-block effect flushes
+
+Check for pending effects before scanning the per-step arrays. Effects
+queued by earlier steps still run in their original order.
+
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -37,6 +37,7 @@
+         private final List<Consumer<Entity>>[] afterEffectsInStep = new List[APPLY_ORDER.length];
+         private final it.unimi.dsi.fastutil.objects.ObjectArrayList<Consumer<Entity>> finalEffects = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
+         private int lastStep = -1;
++        private boolean hasPendingStepEffects;
+ 
+         public StepBasedCollector() {
+             for (int i = 0; i < APPLY_ORDER.length; i++) {
+@@ -70,6 +71,10 @@
+         }
+ 
+         private void flushStep() {
++            if (!this.hasPendingStepEffects) {
++                return;
++            }
++
+             for (int i = 0; i < APPLY_ORDER.length; i++) {
+                 List<Consumer<Entity>> beforeEffects = this.beforeEffectsInStep[i];
+                 if (!beforeEffects.isEmpty()) {
+@@ -89,21 +94,25 @@
+                     afterEffects.clear();
+                 }
+             }
++            this.hasPendingStepEffects = false;
+         }
+ 
+         @Override
+         public void apply(InsideBlockEffectType type) {
+             this.effectsInStep[type.ordinal()] = this.recorded(type);  // Paper - track position inside effect was triggered on
++            this.hasPendingStepEffects = true;
+         }
+ 
+         @Override
+         public void runBefore(InsideBlockEffectType type, Consumer<Entity> effect) {
+             this.beforeEffectsInStep[type.ordinal()].add(effect);
++            this.hasPendingStepEffects = true;
+         }
+ 
+         @Override
+         public void runAfter(InsideBlockEffectType type, Consumer<Entity> effect) {
+             this.afterEffectsInStep[type.ordinal()].add(effect);
++            this.hasPendingStepEffects = true;
+         }
+ 
+         // Paper start - track position inside effect was triggered on

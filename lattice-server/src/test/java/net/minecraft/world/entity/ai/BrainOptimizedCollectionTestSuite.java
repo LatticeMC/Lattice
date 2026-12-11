@@ -164,6 +164,29 @@ class BrainOptimizedCollectionTestSuite {
     }
 
     @Test
+    void discardsNativeEligibilityWhenStatusCallbackExposesMemoryMap() {
+        LiveContext context = liveContext();
+        List<LiveBehavior> behaviors = liveBehaviors(256, MemoryStatus.VALUE_ABSENT);
+        behaviors.set(0, new LiveBehavior("remove-memory", MemoryStatus.VALUE_ABSENT) {
+            @Override
+            public Behavior.Status getStatus() {
+                context.brain.getMemories().remove(MemoryModuleType.ATTACK_TARGET);
+                return super.getStatus();
+            }
+        });
+        assertNativeCandidate(behaviors.size());
+        context.brain.addActivity(Activity.IDLE, 0, ImmutableList.copyOf(behaviors));
+        context.brain.setDefaultActivity(Activity.IDLE);
+        context.brain.useDefaultActivity();
+
+        context.brain.tick(context.level, context.entity);
+
+        assertEquals(0, startCount(behaviors));
+        assertEquals(0, extraConditionCount(behaviors));
+        assertTrue(context.brain.getRunningBehaviors().isEmpty());
+    }
+
+    @Test
     void fallsBackToJavaAfterNativeEligibleBehaviorFailsExtraConditions() {
         LiveContext context = liveContext();
         List<LiveBehavior> behaviors = liveBehaviors(256, MemoryStatus.VALUE_ABSENT);
@@ -339,7 +362,7 @@ class BrainOptimizedCollectionTestSuite {
     private record LiveContext(ServerLevel level, LivingEntity entity, Brain<LivingEntity> brain) {
     }
 
-    private static final class LiveBehavior extends Behavior<LivingEntity> {
+    private static class LiveBehavior extends Behavior<LivingEntity> {
         private final String name;
         private int starts;
         private int extraConditionChecks;

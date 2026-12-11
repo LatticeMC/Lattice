@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 19:17:23 +0800
+Subject: [PATCH] Fast-path empty goal locks
+
+Reset the priorities in one pass when there are no locked flags.
+
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -173,19 +173,23 @@
+             }
+         }
+ 
+-        for (int i = 0; i < GOAL_FLAG_VALUES.length; i++) {
+-            Goal.Flag flag = GOAL_FLAG_VALUES[i];
+-            WrappedGoal locked = lockedFlags.get(flag);
+-            if (locked == null) {
+-                lockedPriorities[i] = Integer.MAX_VALUE;
+-            } else if (!locked.isRunning()) {
+-                lockedFlags.remove(flag);
+-                lockedPriorities[i] = Integer.MAX_VALUE;
+-            } else {
+-                lockedPriorities[i] = locked.isInterruptable() ? locked.getPriority() : Integer.MIN_VALUE;
+-                lockedMask |= 1L << i;
+-            }
+-        }
++        if (lockedFlags.isEmpty()) {
++            Arrays.fill(lockedPriorities, Integer.MAX_VALUE);
++        } else {
++            for (int i = 0; i < GOAL_FLAG_VALUES.length; i++) {
++                Goal.Flag flag = GOAL_FLAG_VALUES[i];
++                WrappedGoal locked = lockedFlags.get(flag);
++                if (locked == null) {
++                    lockedPriorities[i] = Integer.MAX_VALUE;
++                } else if (!locked.isRunning()) {
++                    lockedFlags.remove(flag);
++                    lockedPriorities[i] = Integer.MAX_VALUE;
++                } else {
++                    lockedPriorities[i] = locked.isInterruptable() ? locked.getPriority() : Integer.MIN_VALUE;
++                    lockedMask |= 1L << i;
++                }
++            }
++        }
+ 
+         profilerFiller.pop();
+         profilerFiller.push("goalUpdate");
