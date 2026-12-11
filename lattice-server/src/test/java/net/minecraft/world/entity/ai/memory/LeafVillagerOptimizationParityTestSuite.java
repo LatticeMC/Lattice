@@ -10,6 +10,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import java.util.AbstractList;
 import java.lang.reflect.Constructor;
@@ -93,12 +94,12 @@ class LeafVillagerOptimizationParityTestSuite {
             owner,
             List.of(wrongType)
         );
-        @SuppressWarnings("unchecked")
-        Brain<LivingEntity> brain = mock(Brain.class);
+        List<MemoryModuleType<?>> memoryTypes = List.of(
+            MemoryModuleType.LOOK_TARGET, MemoryModuleType.INTERACTION_TARGET, MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES
+        );
+        Brain<LivingEntity> brain = new Brain<>(memoryTypes, List.of(), ImmutableList.of(), () -> Brain.codec(memoryTypes, List.of()));
         doReturn(brain).when(owner).getBrain();
-        doReturn(Optional.empty()).when(brain).getMemoryInternal(MemoryModuleType.LOOK_TARGET);
-        doReturn(Optional.empty()).when(brain).getMemoryInternal(MemoryModuleType.INTERACTION_TARGET);
-        doReturn(Optional.of(nearby)).when(brain).getMemoryInternal(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
+        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES, nearby);
 
         assertFalse(SetLookAndInteract.create(EntityType.VILLAGER, 4).tryStart(mock(ServerLevel.class), owner, 0L));
         verify(wrongType).getType();
