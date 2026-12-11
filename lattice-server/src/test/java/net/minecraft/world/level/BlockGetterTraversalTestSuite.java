@@ -1,6 +1,7 @@
 package net.minecraft.world.level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -53,6 +54,79 @@ class BlockGetterTraversalTestSuite {
     }
 
     @Test
+    void preservesBaselineVisitsWithZDominantTravel() {
+        Vec3 travel = new Vec3(0.125, -0.25, -1.0);
+        AABB boundingBox = new AABB(0.25, -0.25, -0.75, 1.75, 0.75, 0.75);
+        assertTraversalMatchesBaseline(travel, boundingBox, Integer.MAX_VALUE);
+    }
+
+    @Test
+    void recordsMutatedInitialCursorAndAdvancesOverDuplicateEndPositions() {
+        Vec3 travel = new Vec3(0.125, 0.0, 0.0);
+        AABB boundingBox = new AABB(0.375, 0.375, 0.375, 1.375, 0.875, 0.875);
+
+        for (boolean continueAtEnd : new boolean[]{true, false}) {
+            List<BlockPos> cursors = new ArrayList<>();
+            List<Visit> visits = new ArrayList<>();
+            boolean result = BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, boundingBox, (pos, step) -> {
+                cursors.add(pos);
+                visits.add(new Visit(pos.immutable(), step));
+                if (step == 0 && pos.getX() == 0) {
+                    ((BlockPos.MutableBlockPos)pos).set(2, 0, 0);
+                }
+
+                return step == 0 || continueAtEnd;
+            });
+
+            assertEquals(continueAtEnd, result);
+            assertEquals(List.of(new Visit(BlockPos.ZERO, 0), new Visit(new BlockPos(1, 0, 0), 0), new Visit(BlockPos.ZERO, 1)), visits);
+            assertSame(cursors.get(0), cursors.get(1));
+            assertNotSame(cursors.get(0), cursors.get(2));
+            assertEquals(new BlockPos(continueAtEnd ? 1 : 0, 0, 0), cursors.get(2));
+        }
+    }
+
+    @Test
+    void countsAClippedStepWithOnlyDuplicatePositions() {
+        Vec3 travel = new Vec3(2.0, 0.0, 0.0);
+        AABB boundingBox = new AABB(1.875, 0.375, 0.375, 2.75, 0.875, 0.875);
+        List<Visit> visits = new ArrayList<>();
+
+        boolean result = BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, boundingBox, (pos, step) -> {
+            visits.add(new Visit(pos.immutable(), step));
+            if (step == 0 && pos.getX() == -1) {
+                ((BlockPos.MutableBlockPos)pos).set(1, 0, 0);
+            }
+
+            return step == 0;
+        });
+
+        assertFalse(result);
+        assertEquals(List.of(new Visit(new BlockPos(-1, 0, 0), 0), new Visit(BlockPos.ZERO, 0), new Visit(new BlockPos(2, 0, 0), 2)), visits);
+    }
+
+    @Test
+    void preservesOverriddenBoxCornerAccessorsAndOrder() {
+        List<String> reads = new ArrayList<>();
+        AABB boundingBox = new AABB(0.375, 0.375, 0.375, 1.375, 0.875, 0.875) {
+            @Override
+            public Vec3 getMinPosition() {
+                reads.add("min");
+                return new Vec3(-0.125, this.minY, this.minZ);
+            }
+
+            @Override
+            public Vec3 getMaxPosition() {
+                reads.add("max");
+                return super.getMaxPosition();
+            }
+        };
+
+        assertTraversalMatchesBaseline(new Vec3(0.125, 0.0, 0.0), boundingBox, Integer.MAX_VALUE);
+        assertEquals(List.of("min", "max", "min", "max"), reads);
+    }
+
+    @Test
     void preservesOuterTraversalWhenVisitorReenters() {
         Vec3 travel = new Vec3(0.5, 0.5, 0.5);
         AABB boundingBox = new AABB(1.0, 1.0, 1.0, 1.5, 1.5, 1.5);
@@ -61,10 +135,12 @@ class BlockGetterTraversalTestSuite {
         List<Visit> actual = new ArrayList<>();
         boolean[] reentered = new boolean[1];
         boolean actualResult = BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, boundingBox, (pos, index) -> {
-            actual.add(new Visit(pos.asLong(), index));
+            actual.add(new Visit(pos.immutable(), index));
             if (!reentered[0]) {
                 reentered[0] = true;
+                BlockPos beforeReentry = pos.immutable();
                 BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, new Vec3(-0.25, 0.25, 0.0), boundingBox, (ignoredPos, ignoredIndex) -> true);
+                assertEquals(beforeReentry, pos);
             }
 
             return true;
@@ -125,7 +201,7 @@ class BlockGetterTraversalTestSuite {
         List<Visit> actual = new ArrayList<>();
         boolean[] reentered = new boolean[1];
         boolean actualResult = BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, boundingBox, (pos, index) -> {
-            actual.add(new Visit(pos.asLong(), index));
+            actual.add(new Visit(pos.immutable(), index));
             if (!reentered[0]) {
                 reentered[0] = true;
                 BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, new Vec3(300.0, 0.0, 0.0), boundingBox, (ignoredPos, ignoredIndex) -> true);
@@ -157,7 +233,7 @@ class BlockGetterTraversalTestSuite {
 
     private static BlockGetter.BlockStepVisitor visitor(List<Visit> visits, int stopAfter) {
         return (pos, index) -> {
-            visits.add(new Visit(pos.asLong(), index));
+            visits.add(new Visit(pos.immutable(), index));
             return visits.size() < stopAfter;
         };
     }
@@ -277,6 +353,6 @@ class BlockGetterTraversalTestSuite {
         return y <= z ? new Vec3i(zDirection, -yDirection, -xDirection) : new Vec3i(-yDirection, xDirection, -zDirection);
     }
 
-    private record Visit(long blockPos, int index) {
+    private record Visit(BlockPos blockPos, int index) {
     }
 }

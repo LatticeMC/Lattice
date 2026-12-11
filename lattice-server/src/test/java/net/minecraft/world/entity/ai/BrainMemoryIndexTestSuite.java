@@ -177,6 +177,36 @@ public class BrainMemoryIndexTestSuite {
     }
 
     @Test
+    void processesExpiryAfterEmptyScansWritesAndCopies() throws Exception {
+        var type = MemoryModuleType.LIKED_NOTEBLOCK_COOLDOWN_TICKS;
+        Brain<LivingEntity> original = brain(List.of(type));
+        original.setMemory(type, 42);
+        forget(original);
+        assertEquals(Optional.of(42), original.getMemory(type));
+
+        original.setMemoryWithExpiry(type, 7, 1);
+        forget(original);
+        assertEquals(0, original.getTimeUntilExpiry(type));
+        forget(original);
+        assertEquals(Optional.empty(), original.getMemory(type));
+        forget(original);
+
+        original.setMemoryWithExpiry(type, 9, 3);
+        Brain<LivingEntity> copy = original.copyWithoutBehaviors();
+        forget(copy);
+        assertEquals(2, original.getTimeUntilExpiry(type));
+        assertEquals(2, copy.getTimeUntilExpiry(type));
+
+        original.clearMemories();
+        forget(original);
+        original.setMemoryWithExpiry(type, 13, 0);
+        forget(original);
+        assertEquals(Optional.empty(), original.getMemory(type));
+        assertEquals(Optional.of(9), copy.getMemory(type));
+        assertEquals(2, copy.getTimeUntilExpiry(type));
+    }
+
+    @Test
     void handlesNewTypesAndNullKeysWithoutChangingRegistration() throws Exception {
         var existing = new MemoryModuleType<Integer>(Optional.empty());
         Brain<LivingEntity> brain = brain(List.of(existing));
@@ -288,6 +318,7 @@ public class BrainMemoryIndexTestSuite {
         suite.preservesTtlBoundariesAndSharedValues();
         suite.preservesLiveDebugMapAndEveryMutationRoute();
         suite.preservesCodecCopyAndEmptyCollections();
+        suite.processesExpiryAfterEmptyScansWritesAndCopies();
         suite.handlesNewTypesAndNullKeysWithoutChangingRegistration();
         suite.preservesSensorRegistrationAndSameTickBehaviorReads();
         suite.preservesVirtualExpirableCallbacksAndBrainOverrides();

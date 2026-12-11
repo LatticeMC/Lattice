@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 22:47:35 +0800
+Subject: [PATCH] Skip Brain expiry scans without tickable memories
+
+Mark writes and copies that can require expiry processing. Scan the live
+map after it escapes and preserve the original order of expiry callbacks.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -64,6 +64,7 @@
+     // Lattice - Native brain eligibility: invalidate a snapshot after any memory write.
+     private long latticeMemoryVersion;
+     private boolean latticeMemoryMapEscaped;
++    private boolean latticeNeedsMemoryExpiryScan;
+     private NativeEligibilityPlan latticeNativeEligibilityPlan;
+     private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = new Reference2ReferenceArrayMap<>();
+     private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = new Object2ObjectRBTreeMap<>();
+@@ -188,6 +189,7 @@
+     public void clearMemories() {
+         if (BrainMemoryWriteCensus.isEnabled()) BrainMemoryWriteCensus.recordWrite(this);
+         this.memories.keySet().forEach(memoryModuleType -> this.memories.put((MemoryModuleType<?>)memoryModuleType, Optional.empty()));
++        this.latticeNeedsMemoryExpiryScan = false;
+         this.latticeJobSiteMemory = this.memories.get(MemoryModuleType.JOB_SITE);
+         this.latticeMemoryVersion++;
+         this.latticeNativeEligibilityPlan = null;
+@@ -218,6 +220,7 @@
+                 this.eraseMemory(memoryType);
+             } else {
+                 this.memories.put(memoryType, memory);
++                this.latticeRecordExpiryNeed(memory);
+                 if ((MemoryModuleType<?>) memoryType == MemoryModuleType.JOB_SITE) {
+                     this.latticeJobSiteMemory = memory;
+                 }
+@@ -489,6 +492,7 @@
+             MemoryModuleType<?> memoryModuleType = entry.getKey();
+             if (entry.getValue().isPresent()) {
+                 brain.memories.put(memoryModuleType, entry.getValue());
++                brain.latticeRecordExpiryNeed(entry.getValue());
+             }
+         }
+ 
+@@ -523,15 +527,29 @@
+         }
+     }
+ 
++    private void latticeRecordExpiryNeed(Optional<? extends ExpirableValue<?>> memory) {
++        if (!this.latticeNeedsMemoryExpiryScan && memory.isPresent() && requiresMemoryExpiryTick(memory.get())) {
++            this.latticeNeedsMemoryExpiryScan = true;
++        }
++    }
++
++    private static boolean requiresMemoryExpiryTick(ExpirableValue<?> value) {
++        // Custom subclasses may have callbacks even when their TTL never expires.
++        return value.getClass() != ExpirableValue.class || value.canExpire();
++    }
++
+     private void forgetOutdatedMemories() {
++        if (!this.latticeNeedsMemoryExpiryScan && !this.latticeMemoryMapEscaped) {
++            return;
++        }
++        boolean foundTickableMemory = false;
+         var iterator = this.memories.reference2ReferenceEntrySet().fastIterator();
+         while (iterator.hasNext()) {
+             var entry = iterator.next();
+             if (entry.getValue().isPresent()) {
+                 ExpirableValue<?> expirableValue = (ExpirableValue<?>)entry.getValue().get();
+-                // Custom ExpirableValue subclasses may override callbacks even when they report
+-                // no TTL; preserve those callbacks while skipping the standard no-expiry value.
+-                if (expirableValue.getClass() != ExpirableValue.class || expirableValue.canExpire()) {
++                if (requiresMemoryExpiryTick(expirableValue)) {
++                    foundTickableMemory = true;
+                     if (expirableValue.hasExpired()) {
+                         this.eraseMemory(entry.getKey());
+                     }
+@@ -539,7 +557,11 @@
+                     expirableValue.tick();
+                 }
+             }
++        }
++        // No expirable value or custom callback was reached during this scan.
++        if (!foundTickableMemory) {
++            this.latticeNeedsMemoryExpiryScan = false;
+         }
+     }
+ 
+     public void stopAll(ServerLevel level, E owner) {

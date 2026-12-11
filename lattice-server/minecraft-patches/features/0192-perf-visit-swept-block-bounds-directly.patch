@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 22:49:01 +0800
+Subject: [PATCH] Visit swept block bounds directly
+
+Use a direct loop for each direction-ordered box while preserving
+the traversal's visitor and deduplication semantics.
+
+diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
+--- a/net/minecraft/world/level/BlockGetter.java
++++ b/net/minecraft/world/level/BlockGetter.java
+@@ -225,30 +225,96 @@
+             BlockIntersectionScratch scratch = BlockIntersectionScratch.THREAD_LOCAL.get();
+             LongSet set = scratch.acquire();
+             try {
+-                for (BlockPos blockPos1 : BlockPos.betweenCornersInDirection(boundingBox.move(vec3.scale(-1.0)), vec3)) {
+-                    if (!visitor.visit(blockPos1, 0)) {
++                if (!visitDirectedBox(boundingBox.move(vec3.scale(-1.0)), vec3, set, visitor, 0, true)) {
++                    return false;
++                }
++
++                int steps = addCollisionsAlongTravel(set, vec3, boundingBox, visitor);
++                return steps >= 0 && visitDirectedBox(boundingBox, vec3, set, visitor, steps + 1, false);
++            } finally {
++                scratch.release();
++            }
++        }
++    }
++
++    private static boolean visitDirectedBox(
++        AABB bounds, Vec3 direction, LongSet visited, BlockGetter.BlockStepVisitor visitor, int step, boolean visitBeforeDeduplication
++    ) {
++        Vec3 min = bounds.getMinPosition();
++        int minX = Mth.floor(min.x());
++        int minY = Mth.floor(min.y());
++        int minZ = Mth.floor(min.z());
++        Vec3 max = bounds.getMaxPosition();
++        return visitDirectedBox(
++            minX, minY, minZ, Mth.floor(max.x()), Mth.floor(max.y()), Mth.floor(max.z()), direction, visited, visitor, step, visitBeforeDeduplication
++        );
++    }
++
++    private static boolean visitDirectedBox(
++        int x1, int y1, int z1, int x2, int y2, int z2, Vec3 direction, LongSet visited,
++        BlockGetter.BlockStepVisitor visitor, int step, boolean visitBeforeDeduplication
++    ) {
++        int minX = Math.min(x1, x2);
++        int minY = Math.min(y1, y2);
++        int minZ = Math.min(z1, z2);
++        int maxX = Math.max(x1, x2);
++        int maxY = Math.max(y1, y2);
++        int maxZ = Math.max(z1, z2);
++        int startX = direction.x >= 0.0 ? minX : maxX;
++        int startY = direction.y >= 0.0 ? minY : maxY;
++        int startZ = direction.z >= 0.0 ? minZ : maxZ;
++
++        List<Direction.Axis> axes = Direction.axisStepOrder(direction);
++        Direction.Axis middleAxis = axes.get(1);
++        Direction.Axis innerAxis = axes.get(2);
++        int yStep = direction.get(Direction.Axis.Y) >= 0.0 ? 1 : -1;
++        int middleStep = direction.get(middleAxis) >= 0.0 ? 1 : -1;
++        int innerStep = direction.get(innerAxis) >= 0.0 ? 1 : -1;
++        boolean xIsInner = innerAxis == Direction.Axis.X;
++        int middleStart = xIsInner ? startZ : startX;
++        int innerStart = xIsInner ? startX : startZ;
++        int xSpan = maxX - minX;
++        int ySpan = maxY - minY;
++        int zSpan = maxZ - minZ;
++        int middleSpan = xIsInner ? zSpan : xSpan;
++        int innerSpan = xIsInner ? xSpan : zSpan;
++
++        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
++        // Visit offset zero even when a signed int span overflows, as in the direction iterator.
++        for (int yIndex = 0; ; yIndex++) {
++            int y = startY + yStep * yIndex;
++            for (int middleIndex = 0; ; middleIndex++) {
++                int middle = middleStart + middleStep * middleIndex;
++                for (int innerIndex = 0; ; innerIndex++) {
++                    int inner = innerStart + innerStep * innerIndex;
++                    cursor.set(xIsInner ? inner : middle, y, xIsInner ? middle : inner);
++                    if (visitBeforeDeduplication) {
++                        if (!visitor.visit(cursor, step)) {
++                            return false;
++                        }
++
++                        // The first box records the cursor after the callback, which may mutate it.
++                        visited.add(cursor.asLong());
++                    } else if (visited.add(cursor.asLong()) && !visitor.visit(cursor, step)) {
+                         return false;
+                     }
+ 
+-                    set.add(blockPos1.asLong());
+-                }
+-
+-                int i = addCollisionsAlongTravel(set, vec3, boundingBox, visitor);
+-                if (i < 0) {
+-                    return false;
+-                } else {
+-                    for (BlockPos blockPos2 : BlockPos.betweenCornersInDirection(boundingBox, vec3)) {
+-                        if (set.add(blockPos2.asLong()) && !visitor.visit(blockPos2, i + 1)) {
+-                            return false;
+-                        }
++                    if (innerIndex >= innerSpan) {
++                        break;
+                     }
+-
+-                    return true;
+-                }
+-            } finally {
+-                scratch.release();
+-            }
+-        }
++                }
++
++                if (middleIndex >= middleSpan) {
++                    break;
++                }
++            }
++
++            if (yIndex >= ySpan) {
++                break;
++            }
++        }
++
++        return true;
+     }
+ 
+     private static int addCollisionsAlongTravel(LongSet output, Vec3 travelVector, AABB boundingBox, BlockGetter.BlockStepVisitor stepVisitor) {
+@@ -304,12 +370,9 @@
+                 int floor3 = Mth.floor(d6 - xsize * furthestCorner.getX());
+                 int floor4 = Mth.floor(d7 - ysize * furthestCorner.getY());
+                 int floor5 = Mth.floor(d8 - zsize * furthestCorner.getZ());
+-                int i4 = i3;
+-
+-                for (BlockPos blockPos : BlockPos.betweenCornersInDirection(floor, floor1, floor2, floor3, floor4, floor5, travelVector)) {
+-                    if (output.add(blockPos.asLong()) && !stepVisitor.visit(blockPos, i4)) {
+-                        return -1;
+-                    }
++
++                if (!visitDirectedBox(floor, floor1, floor2, floor3, floor4, floor5, travelVector, output, stepVisitor, i3, false)) {
++                    return -1;
+                 }
+             }
+         }
