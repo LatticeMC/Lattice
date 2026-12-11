@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 00:00:00 +0800
+Subject: [PATCH] Avoid creating listener registries during game event dispatch
+
+Keep the section lookup live so earlier listener callbacks can register or
+unregister listeners in later sections. Preserve custom chunk dispatch.
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -17,6 +17,7 @@
+ import net.minecraft.CrashReportCategory;
+ import net.minecraft.ReportedException;
+ import net.minecraft.core.BlockPos;
++import net.minecraft.core.Holder;
+ import net.minecraft.core.HolderLookup;
+ import net.minecraft.core.SectionPos;
+ import net.minecraft.nbt.CompoundTag;
+@@ -45,6 +46,7 @@
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
++import net.minecraft.world.level.gameevent.GameEvent;
+ import net.minecraft.world.level.gameevent.GameEventListener;
+ import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
+ import net.minecraft.world.level.levelgen.DebugLevelSource;
+@@ -58,6 +60,7 @@
+ import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.level.material.Fluids;
+ import net.minecraft.world.level.storage.TagValueInput;
++import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.ticks.LevelChunkTicks;
+ import net.minecraft.world.ticks.TickContainerAccess;
+ import org.jspecify.annotations.Nullable;
+@@ -294,6 +297,26 @@
+                 .computeIfAbsent(sectionY, i -> new EuclideanGameEventListenerRegistry(serverLevel, sectionY, this::removeGameEventListenerRegistry))
+             : super.getListenerRegistry(sectionY);
+     }
++
++    // Lattice start - Avoid creating listener registries during dispatch
++    public final boolean lattice$visitGameEventListeners(
++        int minSectionY, int maxSectionY, Holder<GameEvent> gameEvent, Vec3 pos, GameEvent.Context context,
++        GameEventListenerRegistry.ListenerVisitor visitor
++    ) {
++        if (this.gameEventListenerRegistrySections.isEmpty()) {
++            return false;
++        }
++        boolean visited = false;
++        for (int sectionY = minSectionY; sectionY <= maxSectionY; sectionY++) {
++            // An earlier listener can register or unregister listeners in a later section.
++            GameEventListenerRegistry registry = this.gameEventListenerRegistrySections.get(sectionY);
++            if (registry != null) {
++                visited |= registry.visitInRangeListeners(gameEvent, pos, context, visitor);
++            }
++        }
++        return visited;
++    }
++    // Lattice end - Avoid creating listener registries during dispatch
+ 
+     // Paper start - Perf: Reduce instructions and provide final method
+     @Override
+diff --git a/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+--- a/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -10,6 +10,7 @@
+ import net.minecraft.util.debug.DebugGameEventInfo;
+ import net.minecraft.util.debug.DebugSubscriptions;
+ import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.phys.Vec3;
+ 
+ public class GameEventDispatcher {
+@@ -54,7 +55,10 @@
+         for (int i = sectionPosCoord; i <= sectionPosCoord3; i++) {
+             for (int i1 = sectionPosCoord2; i1 <= sectionPosCoord5; i1++) {
+                 ChunkAccess chunkNow = this.level.getChunkIfLoadedImmediately(i, i1); // Paper - Use getChunkIfLoadedImmediately
+-                if (chunkNow != null) {
++                if (chunkNow != null && chunkNow.getClass() == LevelChunk.class) { // Lattice - Avoid creating listener registries during dispatch
++                    flag |= ((LevelChunk) chunkNow)
++                        .lattice$visitGameEventListeners(sectionPosCoord1, sectionPosCoord4, gameEvent, pos, context, listenerVisitor);
++                } else if (chunkNow != null) {
+                     for (int i2 = sectionPosCoord1; i2 <= sectionPosCoord4; i2++) {
+                         flag |= chunkNow.getListenerRegistry(i2).visitInRangeListeners(gameEvent, pos, context, listenerVisitor);
+                     }

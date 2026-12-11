@@ -12,9 +12,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.behavior.OneShot;
+import net.minecraft.world.entity.ai.behavior.declarative.BehaviorBuilder;
 import net.minecraft.world.entity.ai.memory.ExpirableValue;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemoryStatus;
@@ -207,6 +211,69 @@ public class BrainMemoryIndexTestSuite {
     }
 
     @Test
+    void presentConditionReadsCurrentValuesFromTheLiveMemoryMap() {
+        var type = MemoryModuleType.LIKED_NOTEBLOCK_COOLDOWN_TICKS;
+        Brain<LivingEntity> original = brain(List.of(type));
+        ServerLevel level = mock(ServerLevel.class);
+        LivingEntity owner = mock(LivingEntity.class);
+        doReturn(original).when(owner).getBrain();
+        List<Integer> observed = new ArrayList<>();
+        OneShot<LivingEntity> behavior = recordPresentMemory(type, observed);
+        assertFalse(behavior.trigger(level, owner, 0));
+
+        original.setMemory(type, 7);
+        assertTrue(behavior.trigger(level, owner, 1));
+        AtomicInteger reads = new AtomicInteger();
+        original.getMemories().put(type, Optional.of(new ExpirableValue<Integer>(0, Long.MAX_VALUE) {
+            @Override
+            public Integer getValue() {
+                return reads.getAndIncrement() == 0 ? 11 : null;
+            }
+        }));
+        assertTrue(behavior.trigger(level, owner, 2));
+        assertFalse(behavior.trigger(level, owner, 3));
+        assertEquals(2, reads.get());
+        original.getMemories().remove(type);
+        assertFalse(behavior.trigger(level, owner, 4));
+        assertEquals(List.of(7, 11), observed);
+    }
+
+    @Test
+    void presentConditionRespectsCustomBrainMemoryReads() {
+        var type = MemoryModuleType.LIKED_NOTEBLOCK_COOLDOWN_TICKS;
+        AtomicInteger reads = new AtomicInteger();
+        Brain<LivingEntity> custom = new Brain<>(List.of(type), List.of(), ImmutableList.of(), () -> null) {
+            @Override
+            public <U> Optional<U> getMemoryInternal(MemoryModuleType<U> key) {
+                return switch (reads.getAndIncrement()) {
+                    case 0 -> null;
+                    case 1 -> Optional.empty();
+                    default -> super.getMemoryInternal(key);
+                };
+            }
+        };
+        custom.setMemory(type, 7);
+        ServerLevel level = mock(ServerLevel.class);
+        LivingEntity owner = mock(LivingEntity.class);
+        doReturn(custom).when(owner).getBrain();
+        List<Integer> observed = new ArrayList<>();
+        OneShot<LivingEntity> behavior = recordPresentMemory(type, observed);
+
+        assertFalse(behavior.trigger(level, owner, 0));
+        assertFalse(behavior.trigger(level, owner, 1));
+        assertTrue(behavior.trigger(level, owner, 2));
+        assertEquals(3, reads.get());
+        assertEquals(List.of(7), observed);
+    }
+
+    private static OneShot<LivingEntity> recordPresentMemory(MemoryModuleType<Integer> type, List<Integer> observed) {
+        return BehaviorBuilder.create(instance -> instance.map(memory -> (level, owner, time) -> {
+            observed.add(instance.get(memory));
+            return true;
+        }, instance.present(type)));
+    }
+
+    @Test
     void handlesNewTypesAndNullKeysWithoutChangingRegistration() throws Exception {
         var existing = new MemoryModuleType<Integer>(Optional.empty());
         Brain<LivingEntity> brain = brain(List.of(existing));
@@ -319,6 +386,8 @@ public class BrainMemoryIndexTestSuite {
         suite.preservesLiveDebugMapAndEveryMutationRoute();
         suite.preservesCodecCopyAndEmptyCollections();
         suite.processesExpiryAfterEmptyScansWritesAndCopies();
+        suite.presentConditionReadsCurrentValuesFromTheLiveMemoryMap();
+        suite.presentConditionRespectsCustomBrainMemoryReads();
         suite.handlesNewTypesAndNullKeysWithoutChangingRegistration();
         suite.preservesSensorRegistrationAndSameTickBehaviorReads();
         suite.preservesVirtualExpirableCallbacksAndBrainOverrides();

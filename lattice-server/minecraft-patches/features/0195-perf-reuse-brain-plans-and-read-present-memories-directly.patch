@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 11 Dec 2026 23:45:44 +0800
+Subject: [PATCH] Reuse Brain plans and read present memories directly
+
+Keep the eligibility plan lookup on the hot path and build only on a cache miss.
+Read the value directly for present conditions and retain virtual memory access for custom brains.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -254,13 +254,31 @@
+         if (this.getClass() != Brain.class) {
+             return this.getMemory(type).orElse(null);
+         }
+-        Optional<? extends ExpirableValue<?>> optional = !this.latticeMemoryMapEscaped && (MemoryModuleType<?>) type == MemoryModuleType.JOB_SITE
++        Optional<? extends ExpirableValue<?>> optional = this.latticeReadMemoryEntry(type);
++        if (optional == null) {
++            throw new IllegalStateException("Unregistered memory fetched: " + type);
++        }
++        return optional.isEmpty() ? null : (U) optional.get().getValue();
++    }
++
++    /**
++     * Reads the current value for a condition that requires a present memory.
++     * Both an unregistered type and an empty memory make that condition false.
++     */
++    @SuppressWarnings("unchecked")
++    public final <U> @Nullable U lattice$getInternalMemoryValueOrNull(MemoryModuleType<U> type) {
++        if (this.getClass() != Brain.class) {
++            Optional<U> memory = this.getMemoryInternal(type);
++            return memory == null ? null : memory.orElse(null);
++        }
++        Optional<? extends ExpirableValue<?>> memory = this.latticeReadMemoryEntry(type);
++        return memory == null || memory.isEmpty() ? null : (U) memory.get().getValue();
++    }
++
++    private @Nullable Optional<? extends ExpirableValue<?>> latticeReadMemoryEntry(MemoryModuleType<?> type) {
++        return !this.latticeMemoryMapEscaped && type == MemoryModuleType.JOB_SITE
+             ? this.latticeJobSiteMemory
+             : this.memories.get(type);
+-        if (optional == null) {
+-            throw new IllegalStateException("Unregistered memory fetched: " + type);
+-        }
+-        return optional.isEmpty() ? null : (U) optional.get().getValue();
+     }
+ 
+     public <U> @Nullable Optional<U> getMemoryInternal(MemoryModuleType<U> type) {
+@@ -591,10 +609,15 @@
+     private void startEachNonRunningBehavior(ServerLevel level, E entity) {
+         long gameTime = level.getGameTime();
+         BehaviorControlArraySet<? super E>[] activeBehaviorGroups = this.activeBehaviorGroups();
+-        NativeEligibilityPlan nativePlan = this.latticeNativeEligibilityPlan();
+-        if (nativePlan.enabled()) {
+-            this.startBehaviorsWithNativeEligibility(level, entity, gameTime, activeBehaviorGroups, nativePlan);
+-            return;
++        if (!this.latticeMemoryMapEscaped) {
++            NativeEligibilityPlan nativePlan = this.latticeNativeEligibilityPlan;
++            if (nativePlan == null) {
++                nativePlan = this.latticeBuildNativeEligibilityPlan();
++            }
++            if (nativePlan.enabled()) {
++                this.startBehaviorsWithNativeEligibility(level, entity, gameTime, activeBehaviorGroups, nativePlan);
++                return;
++            }
+         }
+ 
+         // Lattice - Leaf: iterate a cached array of active behavior groups
+@@ -719,14 +742,10 @@
+         }
+     }
+ 
+-    private NativeEligibilityPlan latticeNativeEligibilityPlan() {
+-        if (this.latticeMemoryMapEscaped) {
+-            return NativeEligibilityPlan.DISABLED;
+-        }
+-        if (this.latticeNativeEligibilityPlan == null) {
+-            this.latticeNativeEligibilityPlan = NativeEligibilityPlan.build(this.activeBehaviorGroups(), this.memories);
+-        }
+-        return this.latticeNativeEligibilityPlan;
++    private NativeEligibilityPlan latticeBuildNativeEligibilityPlan() {
++        NativeEligibilityPlan plan = NativeEligibilityPlan.build(this.activeBehaviorGroups(), this.memories);
++        this.latticeNativeEligibilityPlan = plan;
++        return plan;
+     }
+ 
+     private static final class NativeEligibilityPlan {
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+--- a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+@@ -361,8 +361,7 @@
+                 @Override
+                 public @Nullable MemoryAccessor<F, Value> tryTrigger(ServerLevel level, E entity, long gameTime) {
+                     Brain<?> brain = entity.getBrain();
+-                    Optional<Value> memoryInternal = brain.getMemoryInternal(trigger.memory());
+-                    return memoryInternal == null ? null : trigger.createAccessor(brain, memoryInternal);
++                    return trigger.lattice$createAccessor(brain);
+                 }
+ 
+                 @Override
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java b/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
+--- a/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
+@@ -19,6 +19,11 @@
+ 
+     @Nullable MemoryAccessor<F, Value> createAccessor(Brain<?> brain, Optional<Value> memory);
+ 
++    default @Nullable MemoryAccessor<F, Value> lattice$createAccessor(Brain<?> brain) {
++        Optional<Value> memory = brain.getMemoryInternal(this.memory());
++        return memory == null ? null : this.createAccessor(brain, memory);
++    }
++
+     public record Absent<Value>(@Override MemoryModuleType<Value> memory) implements MemoryCondition<Mu<Unit>, Value> {
+         @Override
+         public MemoryStatus condition() {
+@@ -38,7 +43,13 @@
+         }
+ 
+         @Override
+-        public MemoryAccessor<com.mojang.datafixers.kinds.IdF.Mu, Value> createAccessor(Brain<?> brain, Optional<Value> memory) {
++        public @Nullable MemoryAccessor<IdF.Mu, Value> lattice$createAccessor(Brain<?> brain) {
++            Value value = brain.lattice$getInternalMemoryValueOrNull(this.memory);
++            return value == null ? null : new MemoryAccessor<>(brain, this.memory, IdF.create(value));
++        }
++
++        @Override
++        public MemoryAccessor<IdF.Mu, Value> createAccessor(Brain<?> brain, Optional<Value> memory) {
+             return memory.isEmpty() ? null : new MemoryAccessor<>(brain, this.memory, IdF.create(memory.get()));
+         }
+     }

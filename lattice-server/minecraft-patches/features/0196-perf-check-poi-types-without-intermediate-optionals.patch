@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 00:03:33 +0800
+Subject: [PATCH] Check POI types without intermediate optionals
+
+Look up the holder directly for exact PoiSection instances. Preserve
+subclass getType dispatch and call exists directly on the loaded section.
+
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+--- a/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -335,7 +335,8 @@
+     }
+ 
+     public boolean exists(BlockPos pos, Predicate<Holder<PoiType>> typePredicate) {
+-        return this.getOrLoad(SectionPos.asLong(pos)).map(poiSection -> poiSection.exists(pos, typePredicate)).orElse(false);
++        Optional<PoiSection> section = this.getOrLoad(SectionPos.asLong(pos));
++        return section.isPresent() && section.get().exists(pos, typePredicate);
+     }
+ 
+     public Optional<Holder<PoiType>> getType(BlockPos pos) {
+diff --git a/net/minecraft/world/entity/ai/village/poi/PoiSection.java b/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+--- a/net/minecraft/world/entity/ai/village/poi/PoiSection.java
++++ b/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+@@ -10,6 +10,7 @@
+ import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ import java.util.Optional;
+ import java.util.Set;
+ import java.util.function.BiConsumer;
+@@ -127,7 +128,15 @@
+     }
+ 
+     public boolean exists(BlockPos pos, Predicate<Holder<PoiType>> typePredicate) {
+-        return this.getType(pos).filter(typePredicate).isPresent();
++        if (this.getClass() != PoiSection.class) {
++            return this.getType(pos).filter(typePredicate).isPresent();
++        }
++
++        PoiRecord poiRecord = this.records.get(SectionPos.sectionRelativePos(pos));
++        Holder<PoiType> poiType = poiRecord == null ? null : poiRecord.getPoiType();
++        // Optional.filter checks the predicate after the lookup, even if the result is empty.
++        Objects.requireNonNull(typePredicate);
++        return poiType != null && typePredicate.test(poiType);
+     }
+ 
+     public Optional<Holder<PoiType>> getType(BlockPos pos) {
