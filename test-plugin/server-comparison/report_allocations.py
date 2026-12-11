@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -12,6 +13,11 @@ EVENT_WEIGHTS = {
     "jdk.ObjectAllocationSample": "weight",
     "jdk.ExecutionSample": None,
 }
+HIDDEN_CLASS_SUFFIX = re.compile(r"[/.]0x[0-9a-fA-F]+$")
+
+
+def class_name(name):
+    return HIDDEN_CLASS_SUFFIX.sub("", name).replace("/", ".")
 
 
 def stack_key(event, include_class):
@@ -19,9 +25,9 @@ def stack_key(event, include_class):
     methods = []
     for frame in trace.get("frames", []):
         method = frame["method"]
-        methods.append(method["type"]["name"].replace("/", ".") + "." + method["name"])
+        methods.append(class_name(method["type"]["name"]) + "." + method["name"])
     object_class = event.get("objectClass")
-    name = object_class["name"].replace("/", ".") if include_class and object_class else None
+    name = class_name(object_class["name"]) if include_class and object_class else None
     return name, tuple(methods)
 
 
@@ -67,7 +73,8 @@ def as_markdown(stable, churn, limit):
     lines = ["# Server thread JFR allocation diagnosis", "",
              "Only the JFR A/B diagnostic batch is represented here. TLAB refill bytes are weights,",
              "not bytes allocated by the triggering object. Allocation samples are a separate",
-             "weighted estimate. Outside-TLAB bytes are event allocation sizes. CPU samples are counts."]
+             "weighted estimate. Outside-TLAB bytes are event allocation sizes. CPU samples are counts.",
+             "Stack keys omit the per-JVM address suffix of hidden classes."]
     for mode, pair in (("stable", stable), ("churn", churn)):
         lines += ["", f"## {mode}"]
         for kind in EVENT_WEIGHTS:
@@ -92,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path)
     parser.add_argument("--top", type=int, default=15)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     batch = args.batch.resolve(strict=True)
     protocol = json.loads((batch / "protocol.json").read_text(encoding="utf-8"))
@@ -105,7 +113,8 @@ def main():
             parser.error(f"incomplete diagnostic run: {variant}")
     results = [[read_counts(jfr, batch / f"block-01-{variant}" / f"{mode}.jfr") for variant in "AB"]
                for mode in ("stable", "churn")]
-    with (batch / "allocation-stacks.md").open("x", encoding="utf-8") as report:
+    output = args.output if args.output is not None else batch / "allocation-stacks.md"
+    with output.open("x", encoding="utf-8") as report:
         report.write(as_markdown(*results, args.top))
 
 
