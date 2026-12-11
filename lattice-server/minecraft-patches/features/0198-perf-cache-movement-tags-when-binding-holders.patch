@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 04:02:00 +0800
+Subject: [PATCH] Cache movement tag membership when binding block and fluid holders
+
+Publish the fixed tag bits with the existing reference set. Preserve identity
+lookup, virtual holder dispatch, and the set exposed as a stream.
+
+diff --git a/net/minecraft/core/Holder.java b/net/minecraft/core/Holder.java
+--- a/net/minecraft/core/Holder.java
++++ b/net/minecraft/core/Holder.java
+@@ -6,8 +6,11 @@
+ import java.util.Optional;
+ import java.util.function.Predicate;
+ import java.util.stream.Stream;
++import net.minecraft.core.registries.Registries;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.resources.ResourceKey;
++import net.minecraft.tags.BlockTags;
++import net.minecraft.tags.FluidTags;
+ import net.minecraft.tags.TagKey;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -227,7 +230,44 @@
+         }
+ 
+         void bindTags(Collection<TagKey<T>> tags) {
+-            this.tags = new ReferenceOpenHashSet<>(tags); // Paper - use reference set because TagKey are interned
++            ResourceKey<T> key = this.key;
++            this.tags = key != null && (key.isFor(Registries.BLOCK) || key.isFor(Registries.FLUID))
++                ? new MovementTagSet<>(tags)
++                : new ReferenceOpenHashSet<>(tags); // Paper - use reference set because TagKey are interned
++        }
++
++        // Keep the membership bits with the set so each tag reload publishes one binding.
++        private static final class MovementTagSet<T> extends ReferenceOpenHashSet<TagKey<T>> {
++            private static final int FENCES = 1;
++            private static final int WALLS = 1 << 1;
++            private static final int CLIMBABLE = 1 << 2;
++            private static final int WATER = 1 << 3;
++            private final int movementTags;
++
++            MovementTagSet(Collection<TagKey<T>> tags) {
++                super(tags);
++                this.movementTags = (super.contains(BlockTags.FENCES) ? FENCES : 0)
++                    | (super.contains(BlockTags.WALLS) ? WALLS : 0)
++                    | (super.contains(BlockTags.CLIMBABLE) ? CLIMBABLE : 0)
++                    | (super.contains(FluidTags.WATER) ? WATER : 0);
++            }
++
++            @Override
++            public boolean contains(Object tag) {
++                if (tag == BlockTags.CLIMBABLE) {
++                    return (this.movementTags & CLIMBABLE) != 0;
++                }
++                if (tag == BlockTags.WALLS) {
++                    return (this.movementTags & WALLS) != 0;
++                }
++                if (tag == BlockTags.FENCES) {
++                    return (this.movementTags & FENCES) != 0;
++                }
++                if (tag == FluidTags.WATER) {
++                    return (this.movementTags & WATER) != 0;
++                }
++                return super.contains(tag);
++            }
+         }
+ 
+         @Override
