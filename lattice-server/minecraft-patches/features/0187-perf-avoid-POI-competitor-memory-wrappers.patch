@@ -6,13 +6,49 @@ Subject: [PATCH] Avoid wrapping memory reads in POI competitor scans
 diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
 --- a/net/minecraft/world/entity/ai/Brain.java
 +++ b/net/minecraft/world/entity/ai/Brain.java
-@@ -240,6 +240,16 @@
+@@ -61,4 +61,5 @@
+     private static final BehaviorControlArraySet<?>[] EMPTY_BEHAVIOR_GROUPS = new BehaviorControlArraySet[0];
+     private final Reference2ReferenceOpenHashMap<MemoryModuleType<?>, Optional<? extends ExpirableValue<?>>> memories = new Reference2ReferenceOpenHashMap<>();
++    private @Nullable Optional<? extends ExpirableValue<?>> latticeJobSiteMemory;
+     // Lattice - Native brain eligibility: invalidate a snapshot after any memory write.
+     private long latticeMemoryVersion;
+@@ -167,6 +168,7 @@
+         for (Brain.MemoryValue<?> memoryValue : memoryValues) {
+             memoryValue.setMemoryInternal(this);
+         }
+ 
++        this.latticeJobSiteMemory = this.memories.get(MemoryModuleType.JOB_SITE);
+         this.memories.trim(); // Lattice - Leaf: optimized Brain collections
+     }
+@@ -186,5 +188,6 @@
+     public void clearMemories() {
+         if (BrainMemoryWriteCensus.isEnabled()) BrainMemoryWriteCensus.recordWrite(this);
+         this.memories.keySet().forEach(memoryModuleType -> this.memories.put((MemoryModuleType<?>)memoryModuleType, Optional.empty()));
++        this.latticeJobSiteMemory = this.memories.get(MemoryModuleType.JOB_SITE);
+         this.latticeMemoryVersion++;
+         this.latticeNativeEligibilityPlan = null;
+@@ -214,6 +217,9 @@
+             if (memory.isPresent() && this.isEmptyCollection(memory.get().getValue())) {
+                 this.eraseMemory(memoryType);
+             } else {
+                 this.memories.put(memoryType, memory);
++                if ((MemoryModuleType<?>) memoryType == MemoryModuleType.JOB_SITE) {
++                    this.latticeJobSiteMemory = memory;
++                }
+                 this.latticeMemoryVersion++;
+             }
+@@ -240,6 +246,21 @@
      }
  
-+    /** Returns the value of a registered memory without wrapping a present value. */
++    /** Reads a registered memory without a wrapper for the standard Brain implementation. */
 +    @SuppressWarnings("unchecked")
 +    public final <U> @Nullable U getMemoryValueOrNull(MemoryModuleType<U> type) {
-+        Optional<? extends ExpirableValue<?>> optional = this.memories.get(type);
++        if (this.getClass() != Brain.class) {
++            return this.getMemory(type).orElse(null);
++        }
++        Optional<? extends ExpirableValue<?>> optional = !this.latticeMemoryMapEscaped && (MemoryModuleType<?>) type == MemoryModuleType.JOB_SITE
++            ? this.latticeJobSiteMemory
++            : this.memories.get(type);
 +        if (optional == null) {
 +            throw new IllegalStateException("Unregistered memory fetched: " + type);
 +        }
@@ -22,6 +58,14 @@ diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/enti
      public <U> @Nullable Optional<U> getMemoryInternal(MemoryModuleType<U> type) {
          Optional<? extends ExpirableValue<?>> optional = this.memories.get(type);
          return optional == null ? null : (Optional<U>) optional.map(ExpirableValue::getValue);
+     }
+@@ -470,6 +491,7 @@
+                 brain.memories.put(memoryModuleType, entry.getValue());
+             }
+         }
+ 
++        brain.latticeJobSiteMemory = brain.memories.get(MemoryModuleType.JOB_SITE);
+         return brain;
      }
 diff --git a/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java b/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java
 --- a/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java

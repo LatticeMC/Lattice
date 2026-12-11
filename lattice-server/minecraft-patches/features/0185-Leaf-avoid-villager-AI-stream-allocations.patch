@@ -71,7 +71,18 @@ diff --git a/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/net/mine
 diff --git a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
 --- a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
 +++ b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
-@@ -38,21 +38,19 @@
+@@ -3,3 +3,4 @@
+ import java.util.List;
+ import java.util.Optional;
++import java.util.function.Consumer;
+ import net.minecraft.core.BlockPos;
+@@ -14,4 +15,5 @@
+ import net.minecraft.world.entity.npc.villager.VillagerProfession;
+ import net.minecraft.world.level.pathfinder.Path;
++import org.jspecify.annotations.Nullable;
+ 
+ public class YieldJobSite {
+@@ -38,21 +40,21 @@
                                  return true;
                              } else {
 -                                instance.<List<LivingEntity>>get(nearestLivingEntities)
@@ -91,9 +102,11 @@ diff --git a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java b/net/mine
 -                                            level.debugSynchronizers().updatePoi(blockPos);
 -                                        }
 -                                    });
-+                                for (LivingEntity nearEntity : instance.<List<LivingEntity>>get(nearestLivingEntities)) {
-+                                    if (!(nearEntity instanceof Villager nearVillager) || nearVillager == villager
-+                                        || !nearVillager.isAlive() || !nearbyWantsJobsite(type.get(), nearVillager, blockPos)) {
++                                var scan = instance.<List<LivingEntity>>get(nearestLivingEntities).spliterator();
++                                var candidate = new JobSiteCandidate(villager, type.get(), blockPos);
++                                while (scan.tryAdvance(candidate)) {
++                                    Villager nearVillager = candidate.selected;
++                                    if (nearVillager == null) {
 +                                        continue;
 +                                    }
 +                                    walkTarget.erase();
@@ -108,6 +121,33 @@ diff --git a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java b/net/mine
 +                                }
                                  return true;
                              }
+@@ -63,4 +65,26 @@
+     }
+ 
++    // The spliterator checks callback mutations before the caller erases any memories.
++    private static final class JobSiteCandidate implements Consumer<LivingEntity> {
++        private final Villager owner;
++        private final Holder<PoiType> type;
++        private final BlockPos pos;
++        private @Nullable Villager selected;
++
++        private JobSiteCandidate(Villager owner, Holder<PoiType> type, BlockPos pos) {
++            this.owner = owner;
++            this.type = type;
++            this.pos = pos;
++        }
++
++        @Override
++        public void accept(LivingEntity entity) {
++            if (entity instanceof Villager villager && villager != this.owner && villager.isAlive()
++                && nearbyWantsJobsite(this.type, villager, this.pos)) {
++                this.selected = villager;
++            }
++        }
++    }
++ 
+     private static boolean nearbyWantsJobsite(Holder<PoiType> poi, Villager villager, BlockPos pos) {
+         boolean isPresent = villager.getBrain().getMemory(MemoryModuleType.POTENTIAL_JOB_SITE).isPresent();
 diff --git a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
 --- a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
 +++ b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java

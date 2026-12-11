@@ -157,15 +157,24 @@ public final class NativeGoalQuerySupport {
             if (this.entityIds == null || this.entityIds.length < candidateCount) {
                 final int capacity = Math.max(candidateCount, this.entityIds == null
                         ? MIN_NATIVE_CANDIDATES : this.entityIds.length + (this.entityIds.length >> 1));
-                this.entityIds = new int[capacity];
-                this.entityTypeIds = new int[capacity];
-                this.positions = new double[capacity * NativeEntityQuery.POSITION_STRIDE];
-                this.aabbs = new double[capacity * NativeEntityQuery.AABB_STRIDE];
-                this.alive = new boolean[capacity];
-                this.spectator = new boolean[capacity];
-                this.outputIds = new int[capacity];
-                this.outputDistances = new double[capacity * 2];
+                // Keep the old set usable if one of the allocations fails.
+                final int[] newEntityIds = new int[capacity];
+                final int[] newEntityTypeIds = new int[capacity];
+                final double[] newPositions = new double[capacity * NativeEntityQuery.POSITION_STRIDE];
+                final double[] newAabbs = new double[capacity * NativeEntityQuery.AABB_STRIDE];
+                final boolean[] newAlive = new boolean[capacity];
+                final boolean[] newSpectator = new boolean[capacity];
+                final int[] newOutputIds = new int[capacity];
+                final double[] newOutputDistances = new double[capacity * 2];
                 this.byId.ensureCapacity(capacity);
+                this.entityIds = newEntityIds;
+                this.entityTypeIds = newEntityTypeIds;
+                this.positions = newPositions;
+                this.aabbs = newAabbs;
+                this.alive = newAlive;
+                this.spectator = newSpectator;
+                this.outputIds = newOutputIds;
+                this.outputDistances = newOutputDistances;
             }
             for (int i = candidateCount - 1; i >= 0; --i) {
                 final LivingEntity entity = candidates.get(i);
