@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.Optional;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.util.Mth;
@@ -58,6 +60,36 @@ class BlockGetterTraversalTestSuite {
         Vec3 travel = new Vec3(0.125, -0.25, -1.0);
         AABB boundingBox = new AABB(0.25, -0.25, -0.75, 1.75, 0.75, 0.75);
         assertTraversalMatchesBaseline(travel, boundingBox, Integer.MAX_VALUE);
+    }
+
+    @Test
+    void preservesVisitsAndStopsForSweptPlanesAcrossNegativeChunkEdges() {
+        AABB xPlane = new AABB(-16.075, -59.75, 15.2, -15.475, -57.8, 15.8);
+        AABB zPlane = new AABB(15.2, -59.75, -16.075, 15.8, -57.8, -15.475);
+        for (int stopAfter : new int[]{1, 4, 6, Integer.MAX_VALUE}) {
+            assertTraversalMatchesBaseline(new Vec3(-0.24, 0.0, 0.0), xPlane, stopAfter);
+            assertTraversalMatchesBaseline(new Vec3(0.24, -0.125, 0.0), xPlane, stopAfter);
+            assertTraversalMatchesBaseline(new Vec3(0.0, 0.0, -0.24), zPlane, stopAfter);
+            assertTraversalMatchesBaseline(new Vec3(0.0, -0.125, 0.24), zPlane, stopAfter);
+        }
+    }
+
+    @Test
+    void preservesOverriddenDirectionAxisAccessorInSweptPlanes() {
+        Vec3 direction = new Vec3(0.125, 0.0, 0.0) {
+            @Override
+            public double get(Direction.Axis axis) {
+                return axis == Direction.Axis.Y ? -1.0 : super.get(axis);
+            }
+        };
+        Vec3 to = new Vec3(0.125, 0.0, 0.0) {
+            @Override
+            public Vec3 subtract(Vec3 from) {
+                return direction;
+            }
+        };
+        AABB box = new AABB(0.375, 0.375, 0.375, 1.375, 1.875, 0.875);
+        assertTraversalMatchesBaseline(to, box, Integer.MAX_VALUE);
     }
 
     @Test
@@ -160,6 +192,96 @@ class BlockGetterTraversalTestSuite {
         }));
 
         assertTraversalMatchesBaseline(travel, boundingBox, Integer.MAX_VALUE);
+    }
+
+    @Test
+    void preservesPlaneTraversalWhenVisitorReentersBeforeAndAfterDeduplication() throws ReflectiveOperationException {
+        for (boolean alongX : new boolean[]{true, false}) {
+            AABB box = alongX ? new AABB(0.375, 0.375, 0.375, 1.375, 1.875, 0.875)
+                : new AABB(0.375, 0.375, 0.375, 0.875, 1.875, 1.375);
+            for (int sign : new int[]{-1, 1}) {
+                Vec3 travel = alongX ? new Vec3(sign * 2.0, 0.0, 0.0) : new Vec3(0.0, 0.0, sign * 2.0);
+                assertPlaneBranch(travel, box);
+                for (boolean initial : new boolean[]{true, false}) {
+                    List<Visit> expected = new ArrayList<>();
+                    boolean expectedResult = baselineForEachBlockIntersectedBetween(Vec3.ZERO, travel, box, visitor(expected, Integer.MAX_VALUE));
+                    List<Visit> actual = new ArrayList<>();
+                    boolean[] reentered = new boolean[1];
+                    int depthBefore = scratchDepth();
+                    boolean actualResult = BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, box, (pos, step) -> {
+                        actual.add(new Visit(pos.immutable(), step));
+                        if (!reentered[0] && (step == 0) == initial) {
+                            reentered[0] = true;
+                            BlockPos before = pos.immutable();
+                            Vec3 innerTravel = travel.scale(-1.0);
+                            assertPlaneBranch(innerTravel, box);
+                            for (int stopAfter : new int[]{3, 5}) {
+                                List<Visit> innerExpected = new ArrayList<>();
+                                boolean innerExpectedResult = baselineForEachBlockIntersectedBetween(
+                                    Vec3.ZERO, innerTravel, box, visitor(innerExpected, stopAfter));
+                                List<Visit> innerActual = new ArrayList<>();
+                                boolean innerResult = BlockGetter.forEachBlockIntersectedBetween(
+                                    Vec3.ZERO, innerTravel, box, visitor(innerActual, stopAfter));
+                                assertEquals(innerExpected, innerActual);
+                                assertEquals(innerExpectedResult, innerResult);
+                                assertFalse(innerResult);
+                                assertEquals(stopAfter, innerActual.size());
+                                assertEquals(stopAfter == 3, innerActual.get(stopAfter - 1).index() == 0);
+                                assertEquals(before, pos);
+                            }
+                        }
+                        return true;
+                    });
+                    assertTrue(reentered[0], "Must reenter from the selected plane phase");
+                    assertEquals(expected, actual);
+                    assertEquals(expectedResult, actualResult);
+                    assertEquals(depthBefore, scratchDepth(), "Nested early stops must release their scratch slots");
+                }
+            }
+        }
+    }
+
+    @Test
+    void planeVisitorExceptionsKeepIdentityAndReleaseScratch() throws ReflectiveOperationException {
+        for (boolean alongX : new boolean[]{true, false}) {
+            AABB box = alongX ? new AABB(0.375, 0.375, 0.375, 1.375, 1.875, 0.875)
+                : new AABB(0.375, 0.375, 0.375, 0.875, 1.875, 1.375);
+            for (int sign : new int[]{-1, 1}) {
+                Vec3 travel = alongX ? new Vec3(sign * 2.0, 0.0, 0.0) : new Vec3(0.0, 0.0, sign * 2.0);
+                assertPlaneBranch(travel, box);
+                for (boolean initial : new boolean[]{true, false}) {
+                    List<Visit> expected = new ArrayList<>();
+                    baselineForEachBlockIntersectedBetween(Vec3.ZERO, travel, box, visitor(expected, Integer.MAX_VALUE));
+                    List<Visit> actual = new ArrayList<>();
+                    IllegalStateException failure = new IllegalStateException("plane visitor failure");
+                    int depthBefore = scratchDepth();
+                    assertSame(failure, assertThrows(IllegalStateException.class, () ->
+                        BlockGetter.forEachBlockIntersectedBetween(Vec3.ZERO, travel, box, (pos, step) -> {
+                            actual.add(new Visit(pos.immutable(), step));
+                            if ((step == 0) == initial) throw failure;
+                            return true;
+                        })));
+                    assertEquals(depthBefore, scratchDepth(), "Throwing from either plane phase must release scratch");
+                    assertEquals(expected.subList(0, actual.size()), actual);
+                    assertTraversalMatchesBaseline(travel, box, Integer.MAX_VALUE);
+                }
+            }
+        }
+    }
+
+    private static void assertPlaneBranch(Vec3 travel, AABB box) {
+        assertEquals(Vec3.class, travel.subtract(Vec3.ZERO).getClass());
+        for (AABB bounds : new AABB[]{box.move(travel.scale(-1.0)), box}) {
+            int xSpan = Mth.floor(bounds.maxX) - Mth.floor(bounds.minX);
+            int zSpan = Mth.floor(bounds.maxZ) - Mth.floor(bounds.minZ);
+            assertTrue(xSpan == 0 || zSpan == 0, "Both directed boxes must use the plane branch");
+        }
+    }
+
+    private static int scratchDepth() throws ReflectiveOperationException {
+        Field depth = BlockIntersectionScratch.class.getDeclaredField("depth");
+        depth.setAccessible(true);
+        return depth.getInt(BlockIntersectionScratch.THREAD_LOCAL.get());
     }
 
     @Test

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 06:00:00 +0800
+Subject: [PATCH] Cache the Brain sensor tick order
+
+Snapshot the values of the completed sensor map once per Brain. Use the same
+order when registering required memories and ticking sensors.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -66,7 +66,9 @@
+     private boolean latticeMemoryMapEscaped;
+     private boolean latticeNeedsMemoryExpiryScan;
+     private NativeEligibilityPlan latticeNativeEligibilityPlan;
++    private static final Sensor<?>[] EMPTY_SENSOR_TICK_ORDER = new Sensor<?>[0];
+     private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = new Reference2ReferenceArrayMap<>();
++    private final Sensor<? super E>[] sensorTickOrder;
+     private final Map<Integer, PriorityBehaviorGroups<E>> availableBehaviorsByPriority = new Object2ObjectRBTreeMap<>();
+     private PriorityBehaviorGroups<E>[] behaviorPriorityGroups = (PriorityBehaviorGroups<E>[]) EMPTY_PRIORITY_GROUPS;
+     private BehaviorControlArraySet<? super E>[] activeBehaviorGroups = (BehaviorControlArraySet<? super E>[]) EMPTY_BEHAVIOR_GROUPS;
+@@ -160,7 +162,10 @@
+             this.sensors.put(sensorType, (Sensor<? super E>)sensorType.create());
+         }
+ 
+-        for (Sensor<? super E> sensor : this.sensors.values()) {
++        @SuppressWarnings("unchecked")
++        Sensor<? super E>[] emptySensorTickOrder = (Sensor<? super E>[])EMPTY_SENSOR_TICK_ORDER;
++        this.sensorTickOrder = this.sensors.values().toArray(emptySensorTickOrder);
++        for (Sensor<? super E> sensor : this.sensorTickOrder) {
+             for (MemoryModuleType<?> memoryModuleType1 : sensor.requires()) {
+                 this.memories.put(memoryModuleType1, Optional.empty());
+             }
+@@ -541,7 +546,7 @@
+     }
+ 
+     private void tickSensors(ServerLevel level, E brainHolder) {
+-        for (Sensor<? super E> sensor : this.sensors.values()) {
++        for (Sensor<? super E> sensor : this.sensorTickOrder) {
+             sensor.tick(level, brainHolder);
+         }
+     }

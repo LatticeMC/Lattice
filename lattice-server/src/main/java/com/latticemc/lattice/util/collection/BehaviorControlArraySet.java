@@ -19,7 +19,7 @@ import net.minecraft.world.entity.ai.behavior.BehaviorControl;
  * Original license: GPL-3.0-only<br>
  * Source: https://github.com/Winds-Studio/Leaf/blob/178bcb4/leaf-server/src/main/java/org/dreeam/leaf/util/map/BehaviorControlArraySet.java</p>
  */
-public final class BehaviorControlArraySet<E extends LivingEntity> extends AbstractObjectSet<BehaviorControl<? super E>> {
+public class BehaviorControlArraySet<E extends LivingEntity> extends AbstractObjectSet<BehaviorControl<? super E>> {
     private static final BehaviorControl<?>[] EMPTY = new BehaviorControl<?>[0];
 
     private BehaviorControl<? super E>[] values = (BehaviorControl<? super E>[]) EMPTY;
@@ -49,16 +49,28 @@ public final class BehaviorControlArraySet<E extends LivingEntity> extends Abstr
         return this.values;
     }
 
-    public void incrementRunning() {
-        this.running++;
+    public final void incrementRunning() {
+        this.setRunningCount(this.running + 1);
     }
 
-    public void decrementRunning() {
-        this.running--;
+    public final void decrementRunning() {
+        this.setRunningCount(this.running - 1);
     }
 
-    public boolean hasRunning() {
+    public final boolean hasRunning() {
         return this.running != 0;
+    }
+
+    private void setRunningCount(int running) {
+        boolean wasRunning = this.running != 0;
+        this.running = running;
+        if (wasRunning != (running != 0)) {
+            this.onRunningStateChanged(running != 0);
+        }
+    }
+
+    /** Called when the group's running counter crosses zero in either direction. */
+    protected void onRunningStateChanged(boolean running) {
     }
 
     @Override
@@ -101,7 +113,7 @@ public final class BehaviorControlArraySet<E extends LivingEntity> extends Abstr
         }
         this.values[--this.size] = null;
         if (removed.getStatus() == Behavior.Status.RUNNING) {
-            this.running--;
+            this.decrementRunning();
         }
         return true;
     }
@@ -110,7 +122,7 @@ public final class BehaviorControlArraySet<E extends LivingEntity> extends Abstr
     public void clear() {
         Arrays.fill(this.values, 0, this.size, null);
         this.size = 0;
-        this.running = 0;
+        this.setRunningCount(0);
     }
 
     @Override
@@ -145,7 +157,7 @@ public final class BehaviorControlArraySet<E extends LivingEntity> extends Abstr
                 }
                 BehaviorControlArraySet.this.values[--BehaviorControlArraySet.this.size] = null;
                 if (removed.getStatus() == Behavior.Status.RUNNING) {
-                    BehaviorControlArraySet.this.running--;
+                    BehaviorControlArraySet.this.decrementRunning();
                 }
                 this.next = this.current;
                 this.current = -1;

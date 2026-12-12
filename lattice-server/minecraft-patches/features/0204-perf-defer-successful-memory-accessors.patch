@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 17:15:00 +0800
+Subject: [PATCH] Defer successful memory accessors until a group passes
+
+Specialize only direct PureMemory groups with built-in conditions. Keep every
+getBrain and memory read in order, capturing each Brain and payload separately.
+Materialize successful accessors before invoking the mapper, and leave custom
+conditions and composed builders on the original path.
+
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+--- a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+@@ -202,6 +202,39 @@
+             final BehaviorBuilder.TriggerWithResult<E, A> triggerWithResult = BehaviorBuilder.get(behavior1);
+             final BehaviorBuilder.TriggerWithResult<E, B> triggerWithResult1 = BehaviorBuilder.get(behavior2);
+             final BehaviorBuilder.TriggerWithResult<E, BiFunction<A, B, R>> triggerWithResult2 = BehaviorBuilder.get(mapper);
++            if ((Object)behavior1 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory1 && memory1.lattice$kind != 0
++                && (Object)behavior2 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory2 && memory2.lattice$kind != 0) {
++                return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                    @Override
++                    @SuppressWarnings("unchecked")
++                    public R tryTrigger(ServerLevel level, E entity, long gameTime) {
++                        Brain<?> brain1 = entity.getBrain();
++                        Object payload1 = memory1.lattice$readPayload(brain1);
++                        if (payload1 == null) {
++                            return null;
++                        }
++                        Brain<?> brain2 = entity.getBrain();
++                        Object payload2 = memory2.lattice$readPayload(brain2);
++                        if (payload2 == null) {
++                            return null;
++                        }
++                        A object = (A)memory1.lattice$createCapturedAccessor(brain1, payload1);
++                        B object1 = (B)memory2.lattice$createCapturedAccessor(brain2, payload2);
++                        BiFunction<A, B, R> biFunction = triggerWithResult2.tryTrigger(level, entity, gameTime);
++                        return biFunction == null ? null : biFunction.apply(object, object1);
++                    }
++
++                    @Override
++                    public String debugString() {
++                        return triggerWithResult2.debugString() + " * " + triggerWithResult.debugString() + " * " + triggerWithResult1.debugString();
++                    }
++
++                    @Override
++                    public String toString() {
++                        return this.debugString();
++                    }
++                });
++            }
+             return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
+                 @Override
+                 public R tryTrigger(ServerLevel level, E entity, long gameTime) {
+@@ -242,6 +275,52 @@
+             final BehaviorBuilder.TriggerWithResult<E, T2> triggerWithResult1 = BehaviorBuilder.get(behavior2);
+             final BehaviorBuilder.TriggerWithResult<E, T3> triggerWithResult2 = BehaviorBuilder.get(behavior3);
+             final BehaviorBuilder.TriggerWithResult<E, Function3<T1, T2, T3, R>> triggerWithResult3 = BehaviorBuilder.get(mapper);
++            if ((Object)behavior1 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory1 && memory1.lattice$kind != 0
++                && (Object)behavior2 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory2 && memory2.lattice$kind != 0
++                && (Object)behavior3 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory3 && memory3.lattice$kind != 0) {
++                return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                    @Override
++                    @SuppressWarnings("unchecked")
++                    public R tryTrigger(ServerLevel level, E entity, long gameTime) {
++                        Brain<?> brain1 = entity.getBrain();
++                        Object payload1 = memory1.lattice$readPayload(brain1);
++                        if (payload1 == null) {
++                            return null;
++                        }
++                        Brain<?> brain2 = entity.getBrain();
++                        Object payload2 = memory2.lattice$readPayload(brain2);
++                        if (payload2 == null) {
++                            return null;
++                        }
++                        Brain<?> brain3 = entity.getBrain();
++                        Object payload3 = memory3.lattice$readPayload(brain3);
++                        if (payload3 == null) {
++                            return null;
++                        }
++                        T1 object = (T1)memory1.lattice$createCapturedAccessor(brain1, payload1);
++                        T2 object1 = (T2)memory2.lattice$createCapturedAccessor(brain2, payload2);
++                        T3 object2 = (T3)memory3.lattice$createCapturedAccessor(brain3, payload3);
++                        Function3<T1, T2, T3, R> function3 = triggerWithResult3.tryTrigger(level, entity, gameTime);
++                        return function3 == null ? null : function3.apply(object, object1, object2);
++                    }
++
++                    @Override
++                    public String debugString() {
++                        return triggerWithResult3.debugString()
++                            + " * "
++                            + triggerWithResult.debugString()
++                            + " * "
++                            + triggerWithResult1.debugString()
++                            + " * "
++                            + triggerWithResult2.debugString();
++                    }
++
++                    @Override
++                    public String toString() {
++                        return this.debugString();
++                    }
++                });
++            }
+             return BehaviorBuilder.create(
+                 new BehaviorBuilder.TriggerWithResult<E, R>() {
+                     @Override
+@@ -297,6 +376,61 @@
+             final BehaviorBuilder.TriggerWithResult<E, T3> triggerWithResult2 = BehaviorBuilder.get(behavior3);
+             final BehaviorBuilder.TriggerWithResult<E, T4> triggerWithResult3 = BehaviorBuilder.get(behavior4);
+             final BehaviorBuilder.TriggerWithResult<E, Function4<T1, T2, T3, T4, R>> triggerWithResult4 = BehaviorBuilder.get(mapper);
++            if ((Object)behavior1 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory1 && memory1.lattice$kind != 0
++                && (Object)behavior2 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory2 && memory2.lattice$kind != 0
++                && (Object)behavior3 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory3 && memory3.lattice$kind != 0
++                && (Object)behavior4 instanceof BehaviorBuilder.PureMemory<?, ?, ?> memory4 && memory4.lattice$kind != 0) {
++                return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                    @Override
++                    @SuppressWarnings("unchecked")
++                    public R tryTrigger(ServerLevel level, E entity, long gameTime) {
++                        Brain<?> brain1 = entity.getBrain();
++                        Object payload1 = memory1.lattice$readPayload(brain1);
++                        if (payload1 == null) {
++                            return null;
++                        }
++                        Brain<?> brain2 = entity.getBrain();
++                        Object payload2 = memory2.lattice$readPayload(brain2);
++                        if (payload2 == null) {
++                            return null;
++                        }
++                        Brain<?> brain3 = entity.getBrain();
++                        Object payload3 = memory3.lattice$readPayload(brain3);
++                        if (payload3 == null) {
++                            return null;
++                        }
++                        Brain<?> brain4 = entity.getBrain();
++                        Object payload4 = memory4.lattice$readPayload(brain4);
++                        if (payload4 == null) {
++                            return null;
++                        }
++                        T1 object = (T1)memory1.lattice$createCapturedAccessor(brain1, payload1);
++                        T2 object1 = (T2)memory2.lattice$createCapturedAccessor(brain2, payload2);
++                        T3 object2 = (T3)memory3.lattice$createCapturedAccessor(brain3, payload3);
++                        T4 object3 = (T4)memory4.lattice$createCapturedAccessor(brain4, payload4);
++                        Function4<T1, T2, T3, T4, R> function4 = triggerWithResult4.tryTrigger(level, entity, gameTime);
++                        return function4 == null ? null : function4.apply(object, object1, object2, object3);
++                    }
++
++                    @Override
++                    public String debugString() {
++                        return triggerWithResult4.debugString()
++                            + " * "
++                            + triggerWithResult.debugString()
++                            + " * "
++                            + triggerWithResult1.debugString()
++                            + " * "
++                            + triggerWithResult2.debugString()
++                            + " * "
++                            + triggerWithResult3.debugString();
++                    }
++
++                    @Override
++                    public String toString() {
++                        return this.debugString();
++                    }
++                });
++            }
+             return BehaviorBuilder.create(
+                 new BehaviorBuilder.TriggerWithResult<E, R>() {
+                     @Override
+@@ -356,6 +490,9 @@
+     }
+ 
+     static final class PureMemory<E extends LivingEntity, F extends K1, Value> extends BehaviorBuilder<E, MemoryAccessor<F, Value>> {
++        private final int lattice$kind;
++        private final MemoryModuleType<Value> lattice$memory;
++
+         PureMemory(final MemoryCondition<F, Value> trigger) {
+             super(new BehaviorBuilder.TriggerWithResult<E, MemoryAccessor<F, Value>>() {
+                 @Override
+@@ -374,6 +511,29 @@
+                     return this.debugString();
+                 }
+             });
++            this.lattice$kind = trigger instanceof MemoryCondition.Present<?> ? 1
++                : trigger instanceof MemoryCondition.Absent<?> ? 2
++                : trigger instanceof MemoryCondition.Registered<?> ? 3 : 0;
++            this.lattice$memory = this.lattice$kind == 0 ? null : trigger.memory();
++        }
++
++        // Keep a separate Brain and payload per argument: later reads can mutate or reenter.
++        private @Nullable Object lattice$readPayload(Brain<?> brain) {
++            if (this.lattice$kind == 1) {
++                return brain.lattice$getInternalMemoryValueOrNull(this.lattice$memory);
++            }
++            Optional<Value> memory = brain.getMemoryInternal(this.lattice$memory);
++            return memory == null || this.lattice$kind == 2 && memory.isPresent() ? null : memory;
++        }
++
++        @SuppressWarnings("unchecked")
++        private MemoryAccessor<?, Value> lattice$createCapturedAccessor(Brain<?> brain, Object payload) {
++            return switch (this.lattice$kind) {
++                case 1 -> new MemoryAccessor<>(brain, this.lattice$memory, IdF.create((Value)payload));
++                case 2 -> new MemoryAccessor<>(brain, this.lattice$memory, Const.create(Unit.INSTANCE));
++                case 3 -> new MemoryAccessor<>(brain, this.lattice$memory, OptionalBox.create((Optional<Value>)payload));
++                default -> throw new IllegalStateException("Not a built-in memory condition");
++            };
+         }
+     }
+ 

@@ -12,6 +12,7 @@ import com.google.common.collect.Table;
 import com.google.common.collect.ImmutableList;
 import com.mojang.datafixers.util.Pair;
 import com.latticemc.lattice.nativelib.NativeBrainEligibility;
+import com.latticemc.lattice.util.collection.BehaviorControlArraySet;
 import io.papermc.paper.configuration.WorldConfiguration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,6 +40,96 @@ class BrainOptimizedCollectionTestSuite {
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void runningGroupHookFollowsZeroCrossingsIncludingNegativeCounts() {
+        List<Boolean> transitions = new ArrayList<>();
+        BehaviorControlArraySet<LivingEntity> group = hookedGroup(transitions);
+        group.incrementRunning();
+        group.incrementRunning();
+        group.decrementRunning();
+        assertEquals(List.of(true), transitions);
+        group.decrementRunning();
+        group.decrementRunning();
+        assertTrue(group.hasRunning());
+        group.incrementRunning();
+        assertFalse(group.hasRunning());
+        assertEquals(List.of(true, false, true, false), transitions);
+    }
+
+    @Test
+    void runningGroupHookTracksObjectRemovalIteratorRemovalAndClear() {
+        List<Boolean> transitions = new ArrayList<>();
+        BehaviorControlArraySet<LivingEntity> group = hookedGroup(transitions);
+        RecordingBehavior first = runningProbe("first", new ArrayList<>());
+        RecordingBehavior second = runningProbe("second", new ArrayList<>());
+        first.status = Behavior.Status.RUNNING;
+        second.status = Behavior.Status.RUNNING;
+        group.add(first);
+        group.add(second);
+        group.incrementRunning();
+        group.incrementRunning();
+        assertTrue(group.remove(first));
+        assertTrue(group.hasRunning());
+        assertEquals(1, group.size());
+        assertEquals(List.of(true), transitions);
+        var iterator = group.iterator();
+        assertEquals(second, iterator.next());
+        iterator.remove();
+        assertFalse(group.hasRunning());
+        assertEquals(List.of(true, false), transitions);
+        group.decrementRunning();
+        group.clear();
+        group.clear();
+        assertEquals(List.of(true, false, true, false), transitions);
+        assertTrue(group.isEmpty());
+    }
+
+    @Test
+    void runningGroupHookPreservesStoppedRemovalAndClearsPopulatedGroup() {
+        List<Boolean> transitions = new ArrayList<>();
+        BehaviorControlArraySet<LivingEntity> group = hookedGroup(transitions);
+        RecordingBehavior stoppedFirst = new RecordingBehavior("stopped first");
+        RecordingBehavior running = new RecordingBehavior("running");
+        RecordingBehavior stoppedLast = new RecordingBehavior("stopped last");
+        running.status = Behavior.Status.RUNNING;
+        group.add(stoppedFirst);
+        group.add(running);
+        group.add(stoppedLast);
+        group.incrementRunning();
+
+        assertTrue(group.remove(stoppedFirst));
+        assertTrue(group.hasRunning());
+        assertEquals(List.of(true), transitions);
+        var iterator = group.iterator();
+        assertEquals(running, iterator.next());
+        assertEquals(stoppedLast, iterator.next());
+        iterator.remove();
+        assertThrows(IllegalStateException.class, iterator::remove);
+        assertTrue(group.hasRunning());
+        assertEquals(1, group.size());
+        assertEquals(List.of(true), transitions);
+
+        assertTrue(group.remove(running));
+        assertFalse(group.hasRunning());
+        assertEquals(List.of(true, false), transitions);
+        group.add(running);
+        group.incrementRunning();
+        group.clear();
+        group.clear();
+        assertFalse(group.hasRunning());
+        assertTrue(group.isEmpty());
+        assertEquals(List.of(true, false, true, false), transitions);
+    }
+
+    private static BehaviorControlArraySet<LivingEntity> hookedGroup(List<Boolean> transitions) {
+        return new BehaviorControlArraySet<>() {
+            @Override
+            protected void onRunningStateChanged(boolean running) {
+                transitions.add(running);
+            }
+        };
     }
 
     @Test
@@ -99,6 +190,124 @@ class BrainOptimizedCollectionTestSuite {
         active.add(Activity.REST);
         brain.tick(level, entity);
         assertEquals(List.of("core", "first work", "second work", "late work"), attempts);
+    }
+
+    @Test
+    void ticksInactiveGroupsInPriorityAndRegistrationOrderAndKeepsStatusReads() {
+        LiveContext context = liveContext();
+        List<String> calls = new ArrayList<>();
+        RecordingBehavior work = runningProbe("work", calls);
+        RecordingBehavior core = runningProbe("core", calls);
+        RecordingBehavior later = runningProbe("later", calls);
+        context.brain.addActivity(Activity.WORK, ImmutableList.of(Pair.of(0, work)));
+        context.brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, core), Pair.of(1, later)));
+        Set<Activity> active = context.brain.getActiveActivities();
+        active.addAll(List.of(Activity.CORE, Activity.WORK));
+        context.brain.tick(context.level, context.entity);
+        assertEquals(List.of("work", "core", "later"), calls);
+
+        calls.clear();
+        active.clear();
+        work.stopOnTick = true;
+        work.onStatus = () -> calls.add("status:work:" + work.status);
+        core.onStatus = () -> calls.add("status:core:" + core.status);
+        later.onStatus = () -> calls.add("status:later:" + later.status);
+        context.brain.tick(context.level, context.entity);
+        assertEquals(
+            List.of("status:work:RUNNING", "work", "status:work:STOPPED",
+                "status:core:RUNNING", "core", "status:core:RUNNING",
+                "status:later:RUNNING", "later", "status:later:RUNNING"),
+            calls
+        );
+
+        calls.clear();
+        context.brain.tick(context.level, context.entity);
+        assertEquals(
+            List.of("status:core:RUNNING", "core", "status:core:RUNNING",
+                "status:later:RUNNING", "later", "status:later:RUNNING"),
+            calls
+        );
+    }
+
+    @Test
+    void runningPassSeesNewActivityInCapturedPriorityAfterReentry() {
+        LiveContext context = liveContext();
+        List<String> calls = new ArrayList<>();
+        RecordingBehavior root = runningProbe("root", calls);
+        RecordingBehavior samePriority = runningProbe("same priority", calls);
+        RecordingBehavior newPriority = runningProbe("new priority", calls);
+        context.brain.addActivity(Activity.WORK, ImmutableList.of(Pair.of(0, root)));
+        Set<Activity> active = context.brain.getActiveActivities();
+        active.add(Activity.WORK);
+        root.onStatus = () -> {
+            if (root.status == Behavior.Status.RUNNING) {
+                root.onStatus = () -> {};
+                context.brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, samePriority)));
+                context.brain.addActivity(Activity.REST, ImmutableList.of(Pair.of(-1, newPriority)));
+                active.addAll(List.of(Activity.CORE, Activity.REST));
+                context.brain.tick(context.level, context.entity);
+            }
+        };
+
+        context.brain.tick(context.level, context.entity);
+        assertEquals(List.of("new priority", "root", "same priority", "root", "same priority"), calls);
+    }
+
+    @Test
+    void runningPassKeepsDetachedPrioritiesWhenCallbackReplacesThem() {
+        LiveContext context = liveContext();
+        List<String> calls = new ArrayList<>();
+        RecordingBehavior root = runningProbe("root", calls);
+        RecordingBehavior tail = runningProbe("detached tail", calls);
+        RecordingBehavior replacement = runningProbe("replacement", calls);
+        context.brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, root), Pair.of(1, tail)));
+        context.brain.getActiveActivities().add(Activity.CORE);
+        root.onTick = () -> {
+            calls.add("root");
+            context.brain.removeAllBehaviors();
+            context.brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(1, replacement)));
+            context.brain.tick(context.level, context.entity);
+        };
+
+        context.brain.tick(context.level, context.entity);
+        assertEquals(List.of("root", "replacement", "detached tail"), calls);
+        calls.clear();
+        context.brain.tick(context.level, context.entity);
+        assertEquals(List.of("replacement"), calls);
+    }
+
+    @Test
+    void reentrantStopAllPreservesNonzeroCounterSemantics() {
+        LiveContext context = liveContext();
+        doReturn(context.level).when(context.entity).level();
+        List<String> calls = new ArrayList<>();
+        RecordingBehavior root = runningProbe("root", calls);
+        context.brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, root)));
+        Set<Activity> active = context.brain.getActiveActivities();
+        active.add(Activity.CORE);
+        root.onTick = () -> context.brain.stopAll(context.level, context.entity);
+
+        context.brain.tick(context.level, context.entity);
+        assertEquals(1, root.stopCount);
+        active.clear();
+        root.onStatus = () -> calls.add("status:root:" + root.status);
+        context.brain.tick(context.level, context.entity);
+        assertEquals(List.of("status:root:STOPPED"), calls);
+
+        calls.clear();
+        active.add(Activity.CORE);
+        context.brain.tick(context.level, context.entity);
+        // The old counter went from -1 to 0 when the behavior started again.
+        assertEquals(List.of("status:root:STOPPED"), calls);
+        assertEquals(Behavior.Status.RUNNING, root.status);
+        assertEquals(1, root.tickCount);
+    }
+
+    private static RecordingBehavior runningProbe(String name, List<String> calls) {
+        RecordingBehavior behavior = new RecordingBehavior(name);
+        behavior.allowStart = true;
+        behavior.onTick = () -> calls.add(name);
+        return behavior;
     }
 
     private static BehaviorControl<LivingEntity> recordStartAttempt(List<String> attempts, String name) {
@@ -498,6 +707,8 @@ class BrainOptimizedCollectionTestSuite {
         private final String name;
         private Behavior.Status status = Behavior.Status.STOPPED;
         private boolean allowStart;
+        private Runnable onStatus = () -> {};
+        private Runnable onTick = () -> {};
         private boolean stopOnTick;
         private int tickCount;
         private int stopCount;
@@ -508,6 +719,7 @@ class BrainOptimizedCollectionTestSuite {
 
         @Override
         public Behavior.Status getStatus() {
+            this.onStatus.run();
             return this.status;
         }
 
@@ -525,6 +737,7 @@ class BrainOptimizedCollectionTestSuite {
         public void tickOrStop(ServerLevel level, LivingEntity entity, long gameTime) {
             this.tickCount++;
             this.events.add("tick:" + this.name);
+            this.onTick.run();
             if (this.stopOnTick) {
                 this.status = Behavior.Status.STOPPED;
                 this.stopCount++;
