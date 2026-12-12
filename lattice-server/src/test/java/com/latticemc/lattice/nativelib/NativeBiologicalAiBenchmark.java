@@ -1,155 +1,288 @@
 package com.latticemc.lattice.nativelib;
 
+import com.latticemc.lattice.nativelib.NativeBiologicalAi.Decision;
+import com.latticemc.lattice.nativelib.NativeBiologicalAi.Species;
+import com.latticemc.lattice.nativelib.NativeBiologicalAi.Stimulus;
+import com.latticemc.lattice.nativelib.NativeBiologicalAi.StimulusKind;
+import com.sun.management.ThreadMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Locale;
 
+/** Full wrappers, including input packing and Decision construction, with identical query sequences. */
 public final class NativeBiologicalAiBenchmark {
-    private static final int[] STIMULUS_COUNTS = {0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512};
-    private static volatile int blackhole;
+    private static final ThreadMXBean COUNTERS = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    private static final Backend[] BACKENDS = Backend.values();
+    private static final int[] STIMULUS_COUNTS = {0, 8, 32, 125, 126, 256, 512};
+    private static final int QUERY_COUNT = 64;
+    private static final long TARGET_CPU_NS = 200_000_000L;
+    private static final long MIN_CPU_NS = 100_000_000L;
+    private static final long MAX_WALL_NS = 5_000_000_000L;
+    private static final int MAX_ITERATIONS = 20_000_000;
+    private static volatile long blackhole;
 
     private NativeBiologicalAiBenchmark() {}
 
     public static void main(String[] args) {
         Config config = Config.parse(args);
-        Locale.setDefault(Locale.ROOT);
-        if (!NativeBiologicalAi.isAvailable()) {
-            throw new IllegalStateException("biological AI native unavailable");
+        LatticeNative.ensureLoaded();
+        if (!LatticeNative.isLoaded() || !NativeBiologicalAi.isAvailable()) {
+            throw new IllegalStateException("Biological AI native unavailable: " + LatticeNative.failureReason());
         }
-
-        System.out.printf("Biological AI full-wrapper benchmark%n");
-        System.out.printf("cpu=%s warmup=%d samples=%d iterations=%s%n",
-                LatticeNative.cpuSummary(), config.warmupRounds, config.sampleCount,
-                config.iterations > 0 ? Integer.toString(config.iterations) : "adaptive");
-        System.out.printf("%-9s %-10s %-12s %-12s %-12s %-12s %-9s %-10s%n",
-                "stimuli", "iterations", "java-p50", "java-p95",
-                "native-p50", "native-p95", "speedup", "candidate");
-
-        int firstCandidate = -1;
-        for (int stimulusCount : STIMULUS_COUNTS) {
-            NativeBiologicalAi.Stimulus[] stimuli = createStimuli(stimulusCount);
-            NativeBiologicalAi.Decision expected = javaDecision(stimuli);
-            NativeBiologicalAi.Decision actual = nativeDecision(stimuli);
-            if (!expected.equals(actual)) {
-                throw new AssertionError("Java/native mismatch at " + stimulusCount
-                        + " stimuli: " + expected + " != " + actual);
-            }
-
-            int iterations = config.iterations > 0
-                    ? config.iterations
-                    : Math.max(2_000, Math.min(100_000, 1_000_000 / Math.max(1, stimulusCount)));
-            Evaluator javaEvaluator = () -> hash(javaDecision(stimuli));
-            Evaluator nativeEvaluator = () -> hash(nativeDecision(stimuli));
-            warmup(javaEvaluator, nativeEvaluator, config.warmupRounds, iterations);
-            Result result = measure(javaEvaluator, nativeEvaluator, config.sampleCount, iterations);
-            boolean candidate = result.nativeP50 < result.javaP50 && result.nativeP95 < result.javaP95;
-            if (candidate && firstCandidate < 0) firstCandidate = stimulusCount;
-            System.out.printf("%-9d %-10d %-12.1f %-12.1f %-12.1f %-12.1f %-9.3f %-10s%n",
-                    stimulusCount, iterations, result.javaP50, result.javaP95,
-                    result.nativeP50, result.nativeP95, result.javaP50 / result.nativeP50,
-                    candidate ? "yes" : "no");
+        if (!LatticeNative.isEntityFfmAllowed()) {
+            throw new AssertionError("Real Biological AI FFM requires Java 25+ and enabled native access");
         }
-
-        System.out.printf("blackhole=%d%n", blackhole);
-        System.out.printf("result=%s%n", firstCandidate < 0
-                ? "no full-wrapper native break-even"
-                : "first full-wrapper candidate at " + firstCandidate + " stimuli");
-    }
-
-    private static NativeBiologicalAi.Decision javaDecision(NativeBiologicalAi.Stimulus[] stimuli) {
-        return NativeBiologicalAi.javaDecide(
-                0.83F, 0.47F, 0.72F, 1.75F,
-                false, true, true, 0.18F,
-                true, true, true, stimuli, BiologicalAiProfiles.WOLF);
-    }
-
-    private static NativeBiologicalAi.Decision nativeDecision(NativeBiologicalAi.Stimulus[] stimuli) {
-        return NativeBiologicalAi.nativeDecideWrapper(
-                0.83F, 0.47F, 0.72F, 1.75F,
-                false, true, true, 0.18F,
-                true, true, true, stimuli, BiologicalAiProfiles.WOLF);
-    }
-
-    private static NativeBiologicalAi.Stimulus[] createStimuli(int count) {
-        NativeBiologicalAi.Stimulus[] stimuli = new NativeBiologicalAi.Stimulus[count];
-        NativeBiologicalAi.StimulusKind[] kinds = NativeBiologicalAi.StimulusKind.values();
-        for (int index = 0; index < count; ++index) {
-            stimuli[index] = new NativeBiologicalAi.Stimulus(
-                    kinds[index & 3], 2.0F + index * 0.25F,
-                    0.2F + (index % 7) * 0.1F, true, (index & 1) == 0);
+        if (!COUNTERS.isThreadAllocatedMemorySupported() || !COUNTERS.isCurrentThreadCpuTimeSupported()) {
+            throw new IllegalStateException("Thread CPU/allocation counters unavailable");
         }
-        return stimuli;
-    }
-
-    private static int hash(NativeBiologicalAi.Decision decision) {
-        int value = 31 * decision.action().ordinal() + decision.stimulusIndex();
-        value = 31 * value + Float.floatToIntBits(decision.urgency());
-        value = 31 * value + Float.floatToIntBits(decision.moveSpeed());
-        return 31 * value + Float.floatToIntBits(decision.desiredRange());
-    }
-
-    private static void warmup(Evaluator javaEvaluator, Evaluator nativeEvaluator,
-                               int rounds, int iterations) {
-        int warmupIterations = Math.max(500, iterations / 5);
-        for (int round = 0; round < rounds; ++round) {
-            measureOne(javaEvaluator, warmupIterations);
-            measureOne(nativeEvaluator, warmupIterations);
+        COUNTERS.setThreadAllocatedMemoryEnabled(true);
+        COUNTERS.setThreadCpuTimeEnabled(true);
+        // This wrapper has no JNI fallback: a missing downcall handle must fail the benchmark.
+        new Probe(false, 0).run(Backend.FFM, 0);
+        System.out.printf(Locale.ROOT,
+                "Biological AI full-wrapper java=%s cpu=%s warmup=%d samples=%d reverse=%b iteration-seed=%d%n",
+                Runtime.version(), LatticeNative.cpuSummary(), config.warmupRounds,
+                config.sampleCount, config.reverse, config.iterations);
+        System.out.println("shape,width,backend,iterations,wall-p50-ns/op,wall-p90-ns/op,"
+                + "cpu-p50-ns/op,cpu-p90-ns/op,heap-bytes/op,checksum,parity-checksum");
+        for (int width : config.widths) {
+            measure(new Probe(false, width), config);
+            measure(new Probe(true, width), config);
         }
+        System.out.println("blackhole=" + blackhole);
     }
 
-    private static Result measure(Evaluator javaEvaluator, Evaluator nativeEvaluator,
-                                  int samples, int iterations) {
-        double[] javaTimes = new double[samples];
-        double[] nativeTimes = new double[samples];
-        for (int sample = 0; sample < samples; ++sample) {
-            if ((sample & 1) == 0) {
-                javaTimes[sample] = measureOne(javaEvaluator, iterations);
-                nativeTimes[sample] = measureOne(nativeEvaluator, iterations);
-            } else {
-                nativeTimes[sample] = measureOne(nativeEvaluator, iterations);
-                javaTimes[sample] = measureOne(javaEvaluator, iterations);
+    private static void measure(Probe probe, Config config) {
+        long parityChecksum = 0;
+        for (int query = 0; query < QUERY_COUNT; ++query) {
+            Decision expected = probe.run(Backend.JAVA, query);
+            parityChecksum = parityChecksum * 31 + hash(expected);
+            for (Backend backend : BACKENDS) {
+                Decision actual = probe.run(backend, query);
+                if (!same(expected, actual)) {
+                    throw new AssertionError(probe.shape() + " width=" + probe.width + " query=" + query
+                            + " " + backend + ": " + expected + " != " + actual);
+                }
             }
         }
-        return new Result(percentile(javaTimes, 0.50), percentile(javaTimes, 0.95),
-                percentile(nativeTimes, 0.50), percentile(nativeTimes, 0.95));
+        int iterations = calibrate(probe, config);
+        double[][] wall = new double[BACKENDS.length][config.sampleCount];
+        double[][] cpu = new double[BACKENDS.length][config.sampleCount];
+        double[][] bytes = new double[BACKENDS.length][config.sampleCount];
+        long[] checksums = new long[BACKENDS.length];
+        for (int round = -config.warmupRounds; round < config.sampleCount; ++round) {
+            long expectedChecksum = 0;
+            for (int slot = 0; slot < BACKENDS.length; ++slot) {
+                Backend backend = ordered(round + config.warmupRounds, slot, config.reverse);
+                Sample sample = sample(probe, backend, iterations);
+                if (slot == 0) expectedChecksum = sample.consumed;
+                else requireChecksum(probe, backend, expectedChecksum, sample.consumed);
+                blackhole += sample.consumed;
+                int index = backend.ordinal();
+                checksums[index] = sample.consumed;
+                if (round >= 0) {
+                    if (sample.cpuNanos < MIN_CPU_NS) {
+                        throw new IllegalStateException(probe.shape() + " width=" + probe.width + " " + backend
+                                + " CPU sample too short: " + sample.cpuNanos + "ns; iterations=" + iterations);
+                    }
+                    wall[index][round] = (double) sample.wallNanos / iterations;
+                    cpu[index][round] = (double) sample.cpuNanos / iterations;
+                    bytes[index][round] = (double) sample.bytes / iterations;
+                }
+            }
+        }
+        for (Backend backend : BACKENDS) {
+            int index = backend.ordinal();
+            System.out.printf(Locale.ROOT, "%s,%d,%s,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%d%n",
+                    probe.shape(), probe.width, backend, iterations,
+                    percentile(wall[index], 0.5), percentile(wall[index], 0.9),
+                    percentile(cpu[index], 0.5), percentile(cpu[index], 0.9),
+                    percentile(bytes[index], 0.5), checksums[index], parityChecksum);
+        }
     }
 
-    private static double measureOne(Evaluator evaluator, int iterations) {
-        int checksum = blackhole;
+    private static int calibrate(Probe probe, Config config) {
+        int iterations = config.iterations > 0 ? config.iterations
+                : Math.max(1_000, 50_000 / Math.max(1, probe.width));
+        for (int round = 0; round < 8; ++round) {
+            long minimumCpu = Long.MAX_VALUE;
+            long expectedChecksum = 0;
+            double factor = 2;
+            for (int slot = 0; slot < BACKENDS.length; ++slot) {
+                Backend backend = ordered(round, slot, config.reverse);
+                Sample sample = sample(probe, backend, iterations);
+                if (slot == 0) expectedChecksum = sample.consumed;
+                else requireChecksum(probe, backend, expectedChecksum, sample.consumed);
+                blackhole += sample.consumed;
+                minimumCpu = Math.min(minimumCpu, sample.cpuNanos);
+                double estimate = sample.cpuNanos > 0 ? (double) TARGET_CPU_NS / sample.cpuNanos
+                        : 2.0 * TARGET_CPU_NS / Math.max(1L, sample.wallNanos);
+                factor = Math.max(factor, estimate * 1.25);
+            }
+            if (minimumCpu >= TARGET_CPU_NS) {
+                System.out.printf(Locale.ROOT, "calibration shape=%s width=%d iterations=%d min-cpu-ms=%.2f%n",
+                        probe.shape(), probe.width, iterations, minimumCpu / 1_000_000.0);
+                return iterations;
+            }
+            int next = (int) Math.min(MAX_ITERATIONS, Math.ceil(iterations * Math.min(16, factor)));
+            if (next <= iterations) break;
+            iterations = next;
+        }
+        throw new IllegalStateException(probe.shape() + " width=" + probe.width
+                + " calibration failed within 8 rounds / " + MAX_ITERATIONS + " iterations");
+    }
+
+    private static Backend ordered(int round, int slot, boolean reverse) {
+        int index = Math.floorMod(round + slot, BACKENDS.length);
+        // Alternate direction while rotating the first backend; --reverse mirrors the entire schedule.
+        return BACKENDS[((round & 1) != 0 ^ reverse) ? BACKENDS.length - 1 - index : index];
+    }
+
+    private static Sample sample(Probe probe, Backend backend, int iterations) {
+        long thread = Thread.currentThread().threadId();
+        long beforeBytes = COUNTERS.getThreadAllocatedBytes(thread);
+        long beforeCpu = COUNTERS.getCurrentThreadCpuTime();
+        if (beforeBytes < 0 || beforeCpu < 0) throw new IllegalStateException("Thread counters unavailable");
         long start = System.nanoTime();
-        for (int iteration = 0; iteration < iterations; ++iteration) {
-            checksum = 31 * checksum + evaluator.evaluate();
+        long consumed = 0;
+        for (int base = 0; base < iterations; base += 1_024) {
+            int end = Math.min(iterations, base + 1_024);
+            for (int query = base; query < end; ++query) {
+                consumed = consumed * 31 + hash(probe.run(backend, query));
+            }
+            if (System.nanoTime() - start > MAX_WALL_NS) {
+                throw new IllegalStateException(probe.shape() + " width=" + probe.width
+                        + " sample exceeded 5s for " + backend);
+            }
         }
-        long elapsed = System.nanoTime() - start;
-        blackhole = checksum;
-        return (double) elapsed / iterations;
+        long wallNanos = System.nanoTime() - start;
+        long afterCpu = COUNTERS.getCurrentThreadCpuTime();
+        long afterBytes = COUNTERS.getThreadAllocatedBytes(thread);
+        if (wallNanos > MAX_WALL_NS || afterCpu < beforeCpu || afterBytes < beforeBytes) {
+            throw new IllegalStateException("Invalid or over-5s sample for " + backend);
+        }
+        return new Sample(wallNanos, afterCpu - beforeCpu, afterBytes - beforeBytes, consumed);
+    }
+
+    private static void requireChecksum(Probe probe, Backend backend, long expected, long actual) {
+        if (expected != actual) {
+            throw new AssertionError(probe.shape() + " width=" + probe.width + " checksum mismatch: " + backend);
+        }
+    }
+
+    private static boolean same(Decision a, Decision b) {
+        return a.action() == b.action() && a.stimulusIndex() == b.stimulusIndex()
+                && Float.floatToRawIntBits(a.urgency()) == Float.floatToRawIntBits(b.urgency())
+                && Float.floatToRawIntBits(a.moveSpeed()) == Float.floatToRawIntBits(b.moveSpeed())
+                && Float.floatToRawIntBits(a.desiredRange()) == Float.floatToRawIntBits(b.desiredRange());
+    }
+
+    private static long hash(Decision decision) {
+        long value = 31L * decision.action().ordinal() + decision.stimulusIndex();
+        value = 31 * value + Float.floatToRawIntBits(decision.urgency());
+        value = 31 * value + Float.floatToRawIntBits(decision.moveSpeed());
+        return 31 * value + Float.floatToRawIntBits(decision.desiredRange());
     }
 
     private static double percentile(double[] values, double percentile) {
         double[] sorted = values.clone();
         Arrays.sort(sorted);
-        int index = (int) Math.ceil(sorted.length * percentile) - 1;
-        return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+        return sorted[(int) Math.ceil(sorted.length * percentile) - 1];
     }
 
-    @FunctionalInterface
-    private interface Evaluator {
-        int evaluate();
+    private enum Backend { JAVA, JNI, FFM }
+
+    private record Sample(long wallNanos, long cpuNanos, long bytes, long consumed) {}
+
+    private static final class Probe {
+        private final boolean species;
+        private final int width;
+        private final Stimulus[][] queries = new Stimulus[QUERY_COUNT][];
+
+        Probe(boolean species, int width) {
+            this.species = species;
+            this.width = width;
+            StimulusKind[] kinds = StimulusKind.values();
+            // Fixtures are outside measurement; every timed query still runs the complete wrapper.
+            for (int query = 0; query < QUERY_COUNT; ++query) {
+                Stimulus[] stimuli = new Stimulus[width];
+                int mode = query & 7;
+                for (int i = 0; i < width; ++i) {
+                    stimuli[i] = new Stimulus(kinds[(i + query) & 3], 8 + ((i * 7 + query) & 31),
+                            ((i + query) & 3) * 0.125F, mode < 4 && (i & 3) != 0, (i & 1) == 0);
+                }
+                if (width != 0 && mode < 4) {
+                    stimuli[(query * 17 + width / 2) % width] =
+                            new Stimulus(kinds[mode], 1 + (query & 1) * 0.25F, 0.875F, true, true);
+                }
+                this.queries[query] = stimuli;
+            }
+        }
+
+        String shape() { return this.species ? "species-WOLF" : "custom-WOLF"; }
+
+        Decision run(Backend backend, int query) {
+            int lane = query & (QUERY_COUNT - 1);
+            int mode = lane & 7;
+            float health = mode == 0 ? 0.25F : 0.875F;
+            float energy = mode == 2 ? 0.125F : mode == 4 ? 0.0625F : 0.875F;
+            float aggression = 0.5F + (lane & 3) * 0.125F;
+            float range = 1.5F + (lane & 3) * 0.25F;
+            boolean fire = mode == 0;
+            boolean attack = mode == 1;
+            boolean consume = mode == 2;
+            float danger = (lane & 3) * 0.125F;
+            boolean shelter = (lane & 8) != 0;
+            boolean idle = mode != 5;
+            boolean path = (lane & 16) == 0 || mode == 2;
+            Stimulus[] stimuli = this.queries[lane];
+            Decision decision = switch (backend) {
+                case JAVA -> NativeBiologicalAi.javaDecide(health, energy, aggression, range,
+                        fire, attack, consume, danger, shelter, idle, path, stimuli, BiologicalAiProfiles.WOLF);
+                case JNI -> this.species
+                        ? NativeBiologicalAi.nativeDecideForSpeciesWrapper(Species.WOLF, health, energy, aggression,
+                                range, fire, attack, consume, danger, shelter, idle, path, stimuli)
+                        : NativeBiologicalAi.nativeDecideWrapper(health, energy, aggression, range,
+                                fire, attack, consume, danger, shelter, idle, path, stimuli, BiologicalAiProfiles.WOLF);
+                case FFM -> this.species
+                        ? NativeBiologicalAi.ffmDecideForSpeciesWrapper(Species.WOLF, health, energy, aggression,
+                                range, fire, attack, consume, danger, shelter, idle, path, stimuli)
+                        : NativeBiologicalAi.ffmDecideWrapper(health, energy, aggression, range,
+                                fire, attack, consume, danger, shelter, idle, path, stimuli, BiologicalAiProfiles.WOLF);
+            };
+            if (decision == null) {
+                throw new AssertionError("Real Biological AI " + backend + " handle unavailable: " + shape());
+            }
+            return decision;
+        }
     }
 
-    private record Result(double javaP50, double javaP95, double nativeP50, double nativeP95) {}
-
-    private record Config(int warmupRounds, int sampleCount, int iterations) {
+    private record Config(int warmupRounds, int sampleCount, int iterations, int[] widths, boolean reverse) {
         private static Config parse(String[] args) {
             int warmup = 5;
-            int samples = 15;
+            int samples = 9;
             int iterations = 0;
+            int[] widths = STIMULUS_COUNTS;
+            boolean reverse = Boolean.getBoolean("lattice.biologicalAiBenchmark.reverse");
             for (String argument : args) {
                 if (argument.startsWith("--warmup=")) warmup = positive(argument, "--warmup=");
                 else if (argument.startsWith("--samples=")) samples = positive(argument, "--samples=");
+                // An explicit iteration count is a calibration seed, never a bypass of the CPU floor.
                 else if (argument.startsWith("--iterations=")) iterations = positive(argument, "--iterations=");
+                else if (argument.startsWith("--widths=")) {
+                    widths = Arrays.stream(argument.substring("--widths=".length()).split(",", -1))
+                            .mapToInt(Integer::parseInt).toArray();
+                } else if (argument.equals("--reverse")) reverse = true;
+                else if (argument.equals("--forward")) reverse = false;
                 else throw new IllegalArgumentException("unknown benchmark argument: " + argument);
             }
-            return new Config(warmup, samples, iterations);
+            if (warmup < 5 || samples < 9 || iterations > MAX_ITERATIONS) {
+                throw new IllegalArgumentException("Require warmup>=5, samples>=9 and iterations<=" + MAX_ITERATIONS);
+            }
+            for (int width : widths) {
+                if (width < 0 || width > 512) throw new IllegalArgumentException("Width must be in 0..512");
+            }
+            return new Config(warmup, samples, iterations, widths, reverse);
         }
 
         private static int positive(String argument, String prefix) {

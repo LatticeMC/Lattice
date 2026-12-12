@@ -1,0 +1,15 @@
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    server.tasks.register('leafPortingBenchmark', JavaExec) {
+        dependsOn server.tasks.named('testClasses')
+        classpath = server.sourceSets.test.runtimeClasspath
+        mainClass = 'com.latticemc.lattice.benchmark.LeafPortingBenchmark'
+        jvmArgs '--enable-preview'
+        ['warmup', 'rounds', 'samples', 'case'].each { name ->
+            def value = server.findProperty("leafBench.${name}")
+            if (value != null) {
+                systemProperty "leafBench.${name}", value
+            }
+        }
+    }
+}

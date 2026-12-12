@@ -4,14 +4,14 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /**
- * Evaluator-only benchmark for the live Brain prepared packed-plan path.
- * Inputs are materialized once and the reused output bitmap is prevalidated.
- * This excludes one-time plan materialization and per-tick present-bit refresh;
- * every prepared-into iteration still crosses JNI.
+ * Evaluator-only comparison using prevalidated, reused inputs. Packed routes
+ * consume the output bitmap and CSR routes consume the decoded boolean array.
+ * Plan materialization and per-tick present-bit refresh are outside timing.
  */
 public final class NativeBrainEligibilityBenchmark {
-    private static final int[] REQUIREMENT_COUNTS = {8, 16, 32, 64, 128, 256};
+    private static final int[] REQUIREMENT_COUNTS = {8, 16, 32, 64, 128, 256, 512, 4096};
     private static final int[] REQUIREMENTS_PER_BEHAVIOR = {1, 2, 4};
+    private static final String[] BACKENDS = {"java", "jni", "ffm"};
     private static volatile int blackhole;
 
     private NativeBrainEligibilityBenchmark() {}
@@ -20,116 +20,115 @@ public final class NativeBrainEligibilityBenchmark {
         Config config = Config.parse(args);
         Locale.setDefault(Locale.ROOT);
 
-        if (!NativeBrainEligibility.isAvailable()) {
-            throw new IllegalStateException("Brain eligibility native unavailable: " + LatticeNative.failureReason());
-        }
-        if (NativeBrainEligibility.minimumRequirementCount() != 1) {
-            throw new IllegalStateException("benchmark must run with native threshold 1, got "
-                    + NativeBrainEligibility.minimumRequirementCount());
+        if (!NativeBrainEligibility.isJniAvailable()) {
+            throw new IllegalStateException("Brain eligibility JNI unavailable: " + LatticeNative.failureReason());
         }
 
         System.out.printf("Brain eligibility evaluator-only benchmark%n");
         System.out.printf("cpu=%s warmup=%d samples=%d iterations=%s%n",
                 LatticeNative.cpuSummary(), config.warmupRounds, config.sampleCount,
                 config.iterations > 0 ? Integer.toString(config.iterations) : "adaptive");
-        System.out.printf("%-7s %-5s %-5s %-9s %-10s %-5s %-12s %-12s %-12s %-12s %-12s %-12s %-9s %-9s %-10s%n",
-                "mode", "req", "rpb", "behaviors", "iterations", "gate", "java-p50", "java-p95",
-                "jni-full-p50", "jni-full-p95", "prepared-p50", "prepared-p95",
-                "full-x", "prepared-x", "candidate");
+        System.out.println("mode,requirements,requirements_per_behavior,behaviors,iterations,gate,backend,p50_ns,p95_ns");
 
-        int firstCandidate = -1;
         for (int requirementCount : REQUIREMENT_COUNTS) {
-            boolean sawGateOnLayout = false;
-            boolean allGateOnLayoutsCandidate = true;
             for (int requirementsPerBehavior : REQUIREMENTS_PER_BEHAVIOR) {
                 if (requirementCount % requirementsPerBehavior != 0) continue;
                 NativeBrainEligibility.Batch batch = createBatch(requirementCount, requirementsPerBehavior);
                 NativeBrainEligibility.PackedBatch packed = NativeBrainEligibility.pack(batch);
-                assertPackedParity(batch, packed);
-                boolean nativeGate = NativeBrainEligibility.shouldUseNative(
-                        packed.behaviorCount(), packed.requirementCount(), packed.memoryWordCount());
-
-                int iterations = config.iterations > 0
-                        ? config.iterations
-                        : Math.max(4_000, Math.min(100_000, 4_000_000 / requirementCount));
-                int outputWords = wordsForBehaviors(packed.behaviorCount());
-                long[] nativeOutput = new long[outputWords];
-                NativeBrainEligibility.evaluatePackedInto(packed, nativeOutput);
-                Evaluator javaPacked = () -> Arrays.hashCode(NativeBrainEligibility.javaEvaluatePacked(packed));
-                Evaluator fullJni = () -> Arrays.hashCode(NativeBrainEligibility.evaluate(packed));
-                Evaluator preparedJni = () -> {
-                    NativeBrainEligibility.evaluatePreparedPackedInto(packed, nativeOutput);
-                    return Arrays.hashCode(nativeOutput);
-                };
-                warmup(javaPacked, fullJni, preparedJni, config.warmupRounds, iterations);
-                Result packedResult = measure(javaPacked, fullJni, preparedJni, config.sampleCount, iterations);
-                boolean candidate = nativeGate && packedResult.preparedJniP50 < packedResult.javaP50
-                        && packedResult.preparedJniP95 < packedResult.javaP95;
-                if (nativeGate) {
-                    sawGateOnLayout = true;
-                    allGateOnLayoutsCandidate &= candidate;
-                }
-                printRow("packed", requirementCount, requirementsPerBehavior, batch.behaviorCount(), iterations,
-                        nativeGate, packedResult);
-            }
-            if (sawGateOnLayout && allGateOnLayoutsCandidate && firstCandidate < 0) {
-                firstCandidate = requirementCount;
+                measureCsr(config, batch, requirementsPerBehavior);
+                measurePacked(config, packed, requirementsPerBehavior);
             }
         }
-
         System.out.printf("blackhole=%d%n", blackhole);
-        if (firstCandidate < 0) {
-            System.out.println("result=no prepared-into evaluator-only candidate across tested gate-on layouts; "
-                    + "this excludes present-bit refresh and plan materialization");
-        } else {
-            System.out.printf("result=first prepared-into evaluator-only candidate across every tested gate-on layout at %d requirements; "
-                    + "present-bit refresh and plan materialization are excluded%n", firstCandidate);
-        }
     }
 
-    private static void printRow(String mode, int requirementCount, int requirementsPerBehavior,
-                                 int behaviorCount, int iterations, boolean nativeGate, Result result) {
-        boolean candidate = nativeGate && result.preparedJniP50 < result.javaP50
-                && result.preparedJniP95 < result.javaP95;
-        System.out.printf("%-7s %-5d %-5d %-9d %-10d %-5s %-12.1f %-12.1f %-12.1f %-12.1f %-12.1f %-12.1f %-9.3f %-9.3f %-10s%n",
-                mode, requirementCount, requirementsPerBehavior, behaviorCount, iterations,
-                nativeGate ? "on" : "off",
-                result.javaP50, result.javaP95, result.fullJniP50, result.fullJniP95,
-                result.preparedJniP50, result.preparedJniP95,
-                result.javaP50 / result.fullJniP50, result.javaP50 / result.preparedJniP50,
-                candidate ? "yes" : "no");
+    private static void measureCsr(Config config, NativeBrainEligibility.Batch batch, int requirementsPerBehavior) {
+        int behaviorCount = batch.behaviorCount();
+        int outputWords = NativeBrainEligibility.wordsForBehaviors(behaviorCount);
+        long[] jniOutput = new long[outputWords];
+        long[] ffmOutput = new long[outputWords];
+        boolean[] expected = NativeBrainEligibility.javaEvaluateValidatedCsr(batch);
+        NativeBrainEligibility.jniEvaluateValidatedCsrInto(batch, jniOutput);
+        boolean ffmAvailable = NativeBrainEligibility.tryFfmEvaluateValidatedCsrInto(batch, ffmOutput);
+        if (!Arrays.equals(expected, NativeBrainEligibility.decodeBits(jniOutput, behaviorCount))
+                || (ffmAvailable && !Arrays.equals(jniOutput, ffmOutput))) {
+            throw new AssertionError("CSR evaluator mismatch");
+        }
+        Evaluator javaEvaluator = () -> Arrays.hashCode(NativeBrainEligibility.javaEvaluateValidatedCsr(batch));
+        Evaluator jniEvaluator = () -> {
+            NativeBrainEligibility.jniEvaluateValidatedCsrInto(batch, jniOutput);
+            return Arrays.hashCode(NativeBrainEligibility.decodeBits(jniOutput, behaviorCount));
+        };
+        Evaluator ffmEvaluator = ffmAvailable ? () -> {
+            if (!NativeBrainEligibility.tryFfmEvaluateValidatedCsrInto(batch, ffmOutput)) {
+                throw new IllegalStateException("CSR FFM evaluator unavailable during measurement");
+            }
+            return Arrays.hashCode(NativeBrainEligibility.decodeBits(ffmOutput, behaviorCount));
+        } : null;
+        measure(config, "csr", batch.requirementCount(), requirementsPerBehavior, behaviorCount, batch.memoryWordCount(),
+                javaEvaluator, jniEvaluator, ffmEvaluator);
     }
 
-    private static Result measure(Evaluator javaEvaluator, Evaluator fullJniEvaluator, Evaluator preparedJniEvaluator,
-                                  int samples, int iterations) {
-        double[] javaTimes = new double[samples];
-        double[] fullJniTimes = new double[samples];
-        double[] preparedJniTimes = new double[samples];
-        for (int sample = 0; sample < samples; ++sample) {
-            switch (sample % 3) {
-            case 0 -> {
-                javaTimes[sample] = measureOne(javaEvaluator, iterations);
-                fullJniTimes[sample] = measureOne(fullJniEvaluator, iterations);
-                preparedJniTimes[sample] = measureOne(preparedJniEvaluator, iterations);
+    private static void measurePacked(Config config, NativeBrainEligibility.PackedBatch batch, int requirementsPerBehavior) {
+        int outputWords = NativeBrainEligibility.wordsForBehaviors(batch.behaviorCount());
+        long[] javaOutput = new long[outputWords];
+        long[] jniOutput = new long[outputWords];
+        long[] ffmOutput = new long[outputWords];
+        NativeBrainEligibility.javaEvaluatePreparedPackedInto(batch, javaOutput);
+        NativeBrainEligibility.jniEvaluatePreparedPackedInto(batch, jniOutput);
+        boolean ffmAvailable = NativeBrainEligibility.tryFfmEvaluatePreparedPackedInto(batch, ffmOutput);
+        if (!Arrays.equals(javaOutput, jniOutput) || (ffmAvailable && !Arrays.equals(javaOutput, ffmOutput))) {
+            throw new AssertionError("packed evaluator mismatch");
+        }
+        Evaluator javaEvaluator = () -> {
+            NativeBrainEligibility.javaEvaluatePreparedPackedInto(batch, javaOutput);
+            return Arrays.hashCode(javaOutput);
+        };
+        Evaluator jniEvaluator = () -> {
+            NativeBrainEligibility.jniEvaluatePreparedPackedInto(batch, jniOutput);
+            return Arrays.hashCode(jniOutput);
+        };
+        Evaluator ffmEvaluator = ffmAvailable ? () -> {
+            if (!NativeBrainEligibility.tryFfmEvaluatePreparedPackedInto(batch, ffmOutput)) {
+                throw new IllegalStateException("packed FFM evaluator unavailable during measurement");
             }
-            case 1 -> {
-                preparedJniTimes[sample] = measureOne(preparedJniEvaluator, iterations);
-                javaTimes[sample] = measureOne(javaEvaluator, iterations);
-                fullJniTimes[sample] = measureOne(fullJniEvaluator, iterations);
-            }
-            default -> {
-                fullJniTimes[sample] = measureOne(fullJniEvaluator, iterations);
-                preparedJniTimes[sample] = measureOne(preparedJniEvaluator, iterations);
-                javaTimes[sample] = measureOne(javaEvaluator, iterations);
-            }
-            }
-            if (!NativeBrainEligibility.isAvailable()) {
-                throw new IllegalStateException("native evaluator fell back during measurement");
+            return Arrays.hashCode(ffmOutput);
+        } : null;
+        measure(config, "packed", batch.requirementCount(), requirementsPerBehavior, batch.behaviorCount(),
+                batch.memoryWordCount(), javaEvaluator, jniEvaluator, ffmEvaluator);
+    }
+
+    private static void measure(Config config, String mode, int requirementCount, int requirementsPerBehavior,
+                                int behaviorCount, int memoryWordCount,
+                                Evaluator javaEvaluator, Evaluator jniEvaluator, Evaluator ffmEvaluator) {
+        if (ffmEvaluator == null && LatticeNative.isEntityFfmAllowed()) {
+            throw new IllegalStateException(mode + " FFM evaluator unavailable");
+        }
+        Evaluator[] evaluators = ffmEvaluator == null
+                ? new Evaluator[] {javaEvaluator, jniEvaluator}
+                : new Evaluator[] {javaEvaluator, jniEvaluator, ffmEvaluator};
+        int iterations = config.iterations > 0
+                ? config.iterations
+                : Math.max(4_000, Math.min(100_000, 4_000_000 / requirementCount));
+        int warmupIterations = Math.max(1_000, iterations / 4);
+        for (int round = 0; round < config.warmupRounds; ++round) {
+            for (int offset = 0; offset < evaluators.length; ++offset) {
+                measureOne(evaluators[(round + offset) % evaluators.length], warmupIterations);
             }
         }
-        return new Result(percentile(javaTimes, 0.50), percentile(javaTimes, 0.95),
-                percentile(fullJniTimes, 0.50), percentile(fullJniTimes, 0.95),
-                percentile(preparedJniTimes, 0.50), percentile(preparedJniTimes, 0.95));
+        double[][] samples = new double[evaluators.length][config.sampleCount];
+        for (int sample = 0; sample < config.sampleCount; ++sample) {
+            for (int offset = 0; offset < evaluators.length; ++offset) {
+                int backend = (sample + offset) % evaluators.length;
+                samples[backend][sample] = measureOne(evaluators[backend], iterations);
+            }
+        }
+        boolean nativeGate = NativeBrainEligibility.shouldUseNative(behaviorCount, requirementCount, memoryWordCount);
+        for (int backend = 0; backend < evaluators.length; ++backend) {
+            System.out.printf("%s,%d,%d,%d,%d,%s,%s,%.1f,%.1f%n", mode, requirementCount, requirementsPerBehavior,
+                    behaviorCount, iterations, nativeGate ? "on" : "off", BACKENDS[backend],
+                    percentile(samples[backend], 0.50), percentile(samples[backend], 0.95));
+        }
     }
 
     private static double measureOne(Evaluator evaluator, int iterations) {
@@ -141,34 +140,6 @@ public final class NativeBrainEligibilityBenchmark {
         long elapsed = System.nanoTime() - start;
         blackhole = checksum;
         return (double)elapsed / iterations;
-    }
-
-    private static void warmup(Evaluator javaEvaluator, Evaluator fullJniEvaluator, Evaluator preparedJniEvaluator,
-                               int rounds, int iterations) {
-        int warmupIterations = Math.max(1_000, iterations / 4);
-        for (int round = 0; round < rounds; ++round) {
-            measureOne(javaEvaluator, warmupIterations);
-            measureOne(fullJniEvaluator, warmupIterations);
-            measureOne(preparedJniEvaluator, warmupIterations);
-        }
-    }
-
-    private static void assertPackedParity(NativeBrainEligibility.Batch batch,
-                                           NativeBrainEligibility.PackedBatch packed) {
-        boolean[] expected = NativeBrainEligibility.javaEvaluate(batch);
-        boolean[] packedJava = NativeBrainEligibility.javaEvaluatePacked(packed);
-        boolean[] packedNative = NativeBrainEligibility.evaluate(packed);
-        if (!Arrays.equals(expected, packedJava) || !Arrays.equals(packedJava, packedNative)) {
-            throw new AssertionError("packed Java/native Brain eligibility mismatch");
-        }
-        long[] into = new long[wordsForBehaviors(packed.behaviorCount())];
-        NativeBrainEligibility.evaluatePackedInto(packed, into);
-        for (int behavior = 0; behavior < packed.behaviorCount(); ++behavior) {
-            boolean actual = (into[behavior >>> 6] & (1L << (behavior & 63))) != 0L;
-            if (actual != packedJava[behavior]) {
-                throw new AssertionError("packed JNI bitmap mismatch at behavior " + behavior);
-            }
-        }
     }
 
     private static NativeBrainEligibility.Batch createBatch(int requirementCount, int requirementsPerBehavior) {
@@ -210,18 +181,10 @@ public final class NativeBrainEligibilityBenchmark {
         return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
     }
 
-    private static int wordsForBehaviors(int behaviorCount) {
-        return (int)(((long)behaviorCount + 63L) >>> 6);
-    }
-
     @FunctionalInterface
     private interface Evaluator {
         int evaluate();
     }
-
-    private record Result(double javaP50, double javaP95,
-                          double fullJniP50, double fullJniP95,
-                          double preparedJniP50, double preparedJniP95) {}
 
     private record Config(int warmupRounds, int sampleCount, int iterations) {
         private static Config parse(String[] args) {

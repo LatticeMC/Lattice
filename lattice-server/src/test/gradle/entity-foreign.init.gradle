@@ -1,0 +1,11 @@
+gradle.projectsEvaluated {
+    def server = gradle.rootProject.project(':lattice-server')
+    server.tasks.register('entityForeignBenchmark', JavaExec) {
+        dependsOn server.tasks.named('testClasses')
+        classpath = server.sourceSets.test.runtimeClasspath
+        mainClass = 'com.latticemc.lattice.nativelib.EntityForeignBenchmark'
+        jvmArgs '--enable-native-access=ALL-UNNAMED', '--illegal-native-access=deny', '-Xms512m', '-Xmx512m'
+        systemProperty 'lattice.entityFfmBenchmark.reverse', server.findProperty('entityFfmBenchmark.reverse') ?: 'false'
+        workingDir temporaryDir
+    }
+}
