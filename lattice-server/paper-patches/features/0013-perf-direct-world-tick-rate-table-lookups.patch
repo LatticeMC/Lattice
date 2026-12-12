@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 20:00:00 +0800
+Subject: [PATCH] Use direct lookups for world tick rate tables
+
+Use the same mutable table views and insertion order while avoiding the
+temporary row view in tick rate lookups. Keep serializer behavior unchanged,
+including its immutable empty value.
+
+diff --git a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+--- a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+@@ -1,7 +1,7 @@
+ package io.papermc.paper.configuration;
+ 
+-import com.google.common.collect.HashBasedTable;
+ import com.google.common.collect.Table;
++import com.latticemc.lattice.util.collection.DirectLookupTable;
+ import com.mojang.logging.LogUtils;
+ import io.papermc.paper.FeatureHooks;
+ import io.papermc.paper.configuration.legacy.MaxEntityCollisionsInitializer;
+@@ -538,8 +538,8 @@
+         public int mobSpawner = 1;
+         public int wetFarmland = 1;
+         public int dryFarmland = 1;
+-        public Table<EntityType<?>, String, Integer> sensor = Util.make(HashBasedTable.create(), table -> table.put(EntityType.VILLAGER, "secondarypoisensor", 40));
+-        public Table<EntityType<?>, String, Integer> behavior = Util.make(HashBasedTable.create(), table -> table.put(EntityType.VILLAGER, "validatenearbypoi", -1));
++        public Table<EntityType<?>, String, Integer> sensor = Util.make(DirectLookupTable.create(), table -> table.put(EntityType.VILLAGER, "secondarypoisensor", 40));
++        public Table<EntityType<?>, String, Integer> behavior = Util.make(DirectLookupTable.create(), table -> table.put(EntityType.VILLAGER, "validatenearbypoi", -1));
+     }
+ 
+     @Setting(FeatureSeedsGeneration.FEATURE_SEEDS_KEY)
+diff --git a/src/main/java/io/papermc/paper/configuration/serializer/collection/TableSerializer.java b/src/main/java/io/papermc/paper/configuration/serializer/collection/TableSerializer.java
+--- a/src/main/java/io/papermc/paper/configuration/serializer/collection/TableSerializer.java
++++ b/src/main/java/io/papermc/paper/configuration/serializer/collection/TableSerializer.java
+@@ -1,8 +1,8 @@
+ package io.papermc.paper.configuration.serializer.collection;
+ 
+-import com.google.common.collect.HashBasedTable;
+ import com.google.common.collect.ImmutableTable;
+ import com.google.common.collect.Table;
++import com.latticemc.lattice.util.collection.DirectLookupTable;
+ import io.leangen.geantyref.TypeFactory;
+ import java.lang.reflect.AnnotatedParameterizedType;
+ import java.lang.reflect.AnnotatedType;
+@@ -24,7 +24,7 @@
+ 
+     @Override
+     public Table<?, ?, ?> deserialize(final AnnotatedType type, final ConfigurationNode node) throws SerializationException {
+-        final Table<?, ?, ?> table = HashBasedTable.create();
++        final Table<?, ?, ?> table = DirectLookupTable.create();
+         if (!node.empty() && node.isMap()) {
+             this.deserialize0(table, (AnnotatedParameterizedType) type, node);
+         }
