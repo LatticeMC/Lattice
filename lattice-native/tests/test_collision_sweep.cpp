@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -195,6 +197,423 @@ TEST_CASE("collision: touching boxes (gap=0) are blocked like Paper") {
     adjust_movement_scalar(moving, mv, obstacles, 1);
     // gap = 1 - 1 = 0, not < -eps so not skipped, min(0, 5) = 0
     CHECK(mv[0] == 0.0);
+}
+
+TEST_CASE("collision: ordered zero short-circuit survives shallow penetration and SIMD boundaries") {
+    lattice::cpu::initialize();
+    const std::array<double, 6> moving = {0, 0, 0, 1, 1, 1};
+    const auto same_bits = [](double left, double right) {
+        return std::bit_cast<std::uint64_t>(left) == std::bit_cast<std::uint64_t>(right);
+    };
+
+    // Independent ordered oracle: use the updated direction after every obstacle,
+    // and stop at zero before examining the next obstacle.
+    const auto ordered_offset = [](int axis, const double* box, double desired,
+                                   const std::vector<double>& obstacles) {
+        constexpr double epsilon = 1.0e-7;
+        for (std::size_t base = 0; base < obstacles.size(); base += 6) {
+            if (desired == 0.0) break;
+            bool overlaps = true;
+            for (int cross = 0; cross < 3; ++cross) {
+                if (cross == axis) continue;
+                if (box[cross] - obstacles[base + cross + 3] >= -epsilon
+                        || box[cross + 3] - obstacles[base + cross] <= epsilon) {
+                    overlaps = false;
+                    break;
+                }
+            }
+            if (!overlaps) continue;
+            if (desired > 0.0) {
+                const double gap = obstacles[base + axis] - box[axis + 3];
+                if (gap >= -epsilon && gap < desired) desired = gap;
+            } else if (desired < 0.0) {
+                const double gap = obstacles[base + axis + 3] - box[axis];
+                if (gap <= epsilon && gap > desired) desired = gap;
+            }
+        }
+        return desired;
+    };
+
+    for (int axis = 0; axis < 3; ++axis) {
+        for (double direction : {-1.0, 1.0}) {
+            CAPTURE(axis);
+            CAPTURE(direction);
+            auto touching = moving;
+            touching[axis] = direction > 0.0 ? 1.0 : -1.0;
+            touching[axis + 3] = direction > 0.0 ? 2.0 : 0.0;
+            auto shallow = touching;
+            if (direction > 0.0) shallow[axis] -= 5.0e-8;
+            else shallow[axis + 3] += 5.0e-8;
+            const double shallow_gap = direction > 0.0
+                ? shallow[axis] - moving[axis + 3]
+                : shallow[axis + 3] - moving[axis];
+            REQUIRE(shallow_gap * direction < 0.0);
+            REQUIRE(std::abs(shallow_gap) < 1.0e-7);
+
+            for (bool touching_first : {true, false}) {
+                for (std::size_t count : {3, 4, 5, 7, 8, 9}) {
+                    // The final pair straddles the AVX2/AVX512 batch and tail at 5/9.
+                    for (std::size_t pair_start : {std::size_t{0}, count - 2}) {
+                        CAPTURE(touching_first);
+                        CAPTURE(count);
+                        CAPTURE(pair_start);
+                        std::vector<double> obstacles(count * 6);
+                        for (std::size_t index = 0; index < count; ++index) {
+                            const double distantCoordinate = 10.0 + static_cast<double>(index) * 2.0;
+                            for (int coordinate = 0; coordinate < 3; ++coordinate) {
+                                obstacles[index * 6 + coordinate] = distantCoordinate;
+                                obstacles[index * 6 + coordinate + 3] = distantCoordinate + 1.0;
+                            }
+                        }
+                        const auto& first = touching_first ? touching : shallow;
+                        const auto& second = touching_first ? shallow : touching;
+                        std::copy(first.begin(), first.end(), obstacles.begin() + pair_start * 6);
+                        std::copy(second.begin(), second.end(), obstacles.begin() + (pair_start + 1) * 6);
+                        for (std::size_t index = 0; index < count; ++index) {
+                            for (int coordinate = 0; coordinate < 3; ++coordinate) {
+                                const double min = obstacles[index * 6 + coordinate];
+                                const double max = obstacles[index * 6 + coordinate + 3];
+                                REQUIRE(std::isfinite(min));
+                                REQUIRE(std::isfinite(max));
+                                REQUIRE(min < max);
+                            }
+                        }
+
+                        std::array<double, 3> desired = {0, 0, 0};
+                        desired[axis] = direction;
+                        const double expected_offset = ordered_offset(
+                            axis, moving.data(), direction, obstacles);
+                        REQUIRE(same_bits(expected_offset, touching_first ? 0.0 : shallow_gap));
+                        auto expected_movement = desired;
+                        expected_movement[axis] = expected_offset;
+
+                        const auto check_backend = [&](const char* backend, auto calc, auto adjust) {
+                            CAPTURE(backend);
+                            auto calc_box = moving;
+                            auto calc_obstacles = obstacles;
+                            const double actual_offset = calc(
+                                axis, calc_box.data(), direction, calc_obstacles.data(), count);
+                            CHECK(std::bit_cast<std::uint64_t>(actual_offset) ==
+                                  std::bit_cast<std::uint64_t>(expected_offset));
+                            CHECK(std::equal(calc_box.begin(), calc_box.end(), moving.begin(), same_bits));
+                            CHECK(std::equal(calc_obstacles.begin(), calc_obstacles.end(),
+                                             obstacles.begin(), same_bits));
+
+                            auto adjust_box = moving;
+                            auto adjust_obstacles = obstacles;
+                            auto actual_movement = desired;
+                            adjust(adjust_box.data(), actual_movement.data(),
+                                   adjust_obstacles.data(), count);
+                            for (int result_axis = 0; result_axis < 3; ++result_axis) {
+                                CAPTURE(result_axis);
+                                CHECK(std::bit_cast<std::uint64_t>(actual_movement[result_axis]) ==
+                                      std::bit_cast<std::uint64_t>(expected_movement[result_axis]));
+                            }
+                            CHECK(std::equal(adjust_box.begin(), adjust_box.end(), moving.begin(), same_bits));
+                            CHECK(std::equal(adjust_obstacles.begin(), adjust_obstacles.end(),
+                                             obstacles.begin(), same_bits));
+                        };
+
+                        check_backend("scalar", calc_max_offset_scalar, adjust_movement_scalar);
+                        check_backend("dispatcher", calc_max_offset, adjust_movement);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                        if (lattice::cpu::features().avx2) {
+                            check_backend("avx2", calc_max_offset_avx2, adjust_movement_avx2);
+                        }
+                        if (lattice::cpu::features().avx512f) {
+                            check_backend("avx512", calc_max_offset_avx512, adjust_movement_avx512);
+                        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                        if (lattice::cpu::features().neon) {
+                            check_backend("neon", calc_max_offset_neon, adjust_movement_neon);
+                        }
+#endif
+
+                        std::vector<double> soa(obstacles.size());
+                        for (std::size_t index = 0; index < count; ++index) {
+                            for (std::size_t field = 0; field < 6; ++field) {
+                                soa[field * count + index] = obstacles[index * 6 + field];
+                            }
+                        }
+                        for (bool yzx_order : {false, true}) {
+                            for (bool multi_axis : {false, true}) {
+                                CAPTURE(yzx_order);
+                                CAPTURE(multi_axis);
+                                auto ordered_desired = desired;
+                                if (multi_axis) {
+                                    ordered_desired.fill(direction * 0.25);
+                                    ordered_desired[axis] = direction;
+                                    // A preceding horizontal move can remove cross-axis overlap.
+                                    ordered_desired[axis == 0 ? 2 : 0] = direction * 1.25;
+                                }
+                                auto ordered_expected = ordered_desired;
+                                auto current = moving;
+                                const std::array<int, 3> order = yzx_order
+                                    ? std::array<int, 3>{1, 2, 0}
+                                    : std::array<int, 3>{1, 0, 2};
+                                for (int ordered_axis : order) {
+                                    const double offset = ordered_offset(
+                                        ordered_axis, current.data(),
+                                        ordered_expected[ordered_axis], obstacles);
+                                    ordered_expected[ordered_axis] = offset;
+                                    if (offset != 0.0) {
+                                        current[ordered_axis] += offset;
+                                        current[ordered_axis + 3] += offset;
+                                    }
+                                }
+                                if (!multi_axis) {
+                                    REQUIRE(std::equal(ordered_expected.begin(), ordered_expected.end(),
+                                                       expected_movement.begin(), same_bits));
+                                } else if (axis != 1) {
+                                    const bool other_horizontal_first = (axis == 0) == yzx_order;
+                                    REQUIRE(same_bits(ordered_expected[axis],
+                                        other_horizontal_first ? direction : expected_offset));
+                                }
+
+                                const auto check_ordered_adjust = [&](const char* backend,
+                                        const std::vector<double>& input, auto adjust) {
+                                    CAPTURE(backend);
+                                    auto actual_box = moving;
+                                    auto actual_obstacles = input;
+                                    auto actual = ordered_desired;
+                                    adjust(actual_box.data(), actual.data(), actual_obstacles.data(),
+                                           count, yzx_order);
+                                    for (int result_axis = 0; result_axis < 3; ++result_axis) {
+                                        CAPTURE(result_axis);
+                                        CHECK(same_bits(actual[result_axis], ordered_expected[result_axis]));
+                                    }
+                                    CHECK(std::equal(actual_box.begin(), actual_box.end(),
+                                                     moving.begin(), same_bits));
+                                    CHECK(std::equal(actual_obstacles.begin(), actual_obstacles.end(),
+                                                     input.begin(), same_bits));
+                                };
+                                check_ordered_adjust("aos-dispatch-ordered", obstacles,
+                                    [](const double* box, double* movement, const double* input,
+                                       std::size_t size, bool yzx) {
+                                        if (yzx) adjust_movement_yzx(box, movement, input, size);
+                                        else adjust_movement(box, movement, input, size);
+                                    });
+                                check_ordered_adjust("soa-scalar", soa, adjust_movement_soa_scalar);
+                                check_ordered_adjust("soa-dispatch", soa, adjust_movement_soa);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                                const auto& features = lattice::cpu::features();
+                                if (features.avx2) {
+                                    check_ordered_adjust("soa-avx2", soa, adjust_movement_soa_avx2);
+                                    check_ordered_adjust("gather-avx2", obstacles, adjust_movement_gather_avx2);
+                                }
+                                if (features.avx512f) {
+                                    check_ordered_adjust("soa-avx512", soa, adjust_movement_soa_avx512);
+                                    check_ordered_adjust("gather-avx512", obstacles, adjust_movement_gather_avx512);
+                                }
+                                if (features.avx2 || features.avx512f) {
+                                    check_ordered_adjust("gather-dispatch", obstacles,
+                                        [](const double* box, double* movement, const double* input,
+                                           std::size_t size, bool yzx) {
+                                            REQUIRE(adjust_movement_hardware_gather(
+                                                box, movement, input, size, yzx));
+                                        });
+                                }
+#endif
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("collision: NaN desired and unordered cross-axis comparisons preserve scalar sweep bits") {
+    lattice::cpu::initialize();
+    const auto same_bits = [](double left, double right) {
+        return std::bit_cast<std::uint64_t>(left) == std::bit_cast<std::uint64_t>(right);
+    };
+    const double nan = std::bit_cast<double>(std::uint64_t{0x7ff8000000001234});
+    const double inf = std::numeric_limits<double>::infinity();
+
+    const auto check_fixture = [&](int axis, const std::array<double, 6>& moving,
+                                   double desired, const std::vector<double>& aos,
+                                   double expected_offset, double direction) {
+        const std::size_t count = aos.size() / 6;
+        // Freeze the scalar contract with an explicit clamp/skip/payload result
+        // before using scalar axis calls as the full-sweep reference.
+        REQUIRE(same_bits(calc_max_offset_scalar(
+            axis, moving.data(), desired, aos.data(), count), expected_offset));
+        const auto check_calc = [&](const char* backend, auto calc) {
+            CAPTURE(backend);
+            auto box = moving;
+            auto input = aos;
+            CHECK(same_bits(calc(axis, box.data(), desired, input.data(), count), expected_offset));
+            CHECK(std::equal(box.begin(), box.end(), moving.begin(), same_bits));
+            CHECK(std::equal(input.begin(), input.end(), aos.begin(), same_bits));
+        };
+        check_calc("aos-dispatch", calc_max_offset);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        const auto& features = lattice::cpu::features();
+        if (features.avx2) check_calc("aos-avx2", calc_max_offset_avx2);
+        if (features.avx512f) check_calc("aos-avx512", calc_max_offset_avx512);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (lattice::cpu::features().neon) check_calc("aos-neon", calc_max_offset_neon);
+#endif
+
+        std::vector<double> soa(aos.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            for (std::size_t field = 0; field < 6; ++field) {
+                soa[field * count + index] = aos[index * 6 + field];
+            }
+        }
+        for (bool yzx_order : {false, true}) {
+            CAPTURE(yzx_order);
+            // Resolve all three nonzero movements, including propagation of a
+            // NaN movement into the box used by subsequent cross-axis checks.
+            std::array<double, 3> initial = {
+                direction * 0.125, direction * 0.125, direction * 0.125};
+            initial[axis] = desired;
+            auto expected = initial;
+            auto current = moving;
+            const std::array<int, 3> order = yzx_order
+                ? std::array<int, 3>{1, 2, 0}
+                : std::array<int, 3>{1, 0, 2};
+            for (int ordered_axis : order) {
+                const double offset = calc_max_offset_scalar(
+                    ordered_axis, current.data(), expected[ordered_axis], aos.data(), count);
+                expected[ordered_axis] = offset;
+                if (offset != 0.0) {
+                    current[ordered_axis] += offset;
+                    current[ordered_axis + 3] += offset;
+                }
+            }
+            REQUIRE(same_bits(expected[axis], expected_offset));
+
+            const auto check_sweep = [&](const char* backend,
+                                          const std::vector<double>& input, auto adjust) {
+                CAPTURE(backend);
+                auto box = moving;
+                auto obstacles = input;
+                auto actual = initial;
+                adjust(box.data(), actual.data(), obstacles.data(), count, yzx_order);
+                for (int result_axis = 0; result_axis < 3; ++result_axis) {
+                    CAPTURE(result_axis);
+                    CHECK(same_bits(actual[result_axis], expected[result_axis]));
+                }
+                CHECK(std::equal(box.begin(), box.end(), moving.begin(), same_bits));
+                CHECK(std::equal(obstacles.begin(), obstacles.end(), input.begin(), same_bits));
+            };
+            check_sweep("aos-dispatch", aos,
+                [](const double* box, double* movement, const double* input,
+                   std::size_t size, bool yzx) {
+                    if (yzx) adjust_movement_yzx(box, movement, input, size);
+                    else adjust_movement(box, movement, input, size);
+                });
+            check_sweep("soa-scalar", soa, adjust_movement_soa_scalar);
+            check_sweep("soa-dispatch", soa, adjust_movement_soa);
+            if (!yzx_order) {
+                const auto check_aos_sweep = [&](const char* backend, auto adjust) {
+                    check_sweep(backend, aos,
+                        [adjust](const double* box, double* movement, const double* input,
+                                 std::size_t size, bool) {
+                            adjust(box, movement, input, size);
+                        });
+                };
+                check_aos_sweep("aos-scalar", adjust_movement_scalar);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                if (features.avx2) check_aos_sweep("aos-avx2", adjust_movement_avx2);
+                if (features.avx512f) check_aos_sweep("aos-avx512", adjust_movement_avx512);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                if (lattice::cpu::features().neon) {
+                    check_aos_sweep("aos-neon", adjust_movement_neon);
+                }
+#endif
+            }
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            if (features.avx2) {
+                check_sweep("soa-avx2", soa, adjust_movement_soa_avx2);
+                check_sweep("gather-avx2", aos, adjust_movement_gather_avx2);
+            }
+            if (features.avx512f) {
+                check_sweep("soa-avx512", soa, adjust_movement_soa_avx512);
+                check_sweep("gather-avx512", aos, adjust_movement_gather_avx512);
+            }
+            if (features.avx2 || features.avx512f) {
+                check_sweep("gather-dispatch", aos,
+                    [](const double* box, double* movement, const double* input,
+                       std::size_t size, bool yzx) {
+                        REQUIRE(adjust_movement_hardware_gather(
+                            box, movement, input, size, yzx));
+                    });
+            }
+#endif
+        }
+    };
+
+    for (int axis = 0; axis < 3; ++axis) {
+        for (double direction : {-1.0, 1.0}) {
+            for (std::size_t count : {3, 4, 5, 7, 8, 9}) {
+                CAPTURE(axis);
+                CAPTURE(direction);
+                CAPTURE(count);
+                const std::array<double, 6> moving = {0, 0, 0, 1, 1, 1};
+                std::vector<double> obstacles(count * 6);
+                for (std::size_t index = 0; index < count; ++index) {
+                    const double distant = 10.0 + static_cast<double>(index) * 2.0;
+                    for (int coordinate = 0; coordinate < 3; ++coordinate) {
+                        obstacles[index * 6 + coordinate] = distant;
+                        obstacles[index * 6 + coordinate + 3] = distant + 1.0;
+                    }
+                }
+                // Last obstacle is a SIMD lane at 4/8 and a tail at 3/5/7/9
+                // for AVX2; 8/9 also straddle the AVX512 lane/tail boundary.
+                const std::size_t base = (count - 1) * 6;
+                std::copy(moving.begin(), moving.end(), obstacles.begin() + base);
+                obstacles[base + axis] = direction > 0.0 ? 1.5 : -1.5;
+                obstacles[base + axis + 3] = direction > 0.0 ? 2.5 : -0.5;
+
+                const double desired_nan = std::bit_cast<double>(
+                    std::bit_cast<std::uint64_t>(nan)
+                    | (direction < 0.0 ? std::uint64_t{0x8000000000000000} : std::uint64_t{0}));
+                check_fixture(axis, moving, desired_nan, obstacles, desired_nan, direction);
+
+                for (int cross : {(axis + 1) % 3, (axis + 2) % 3}) {
+                    // Probe each operand of both skip differences. Inf-Inf
+                    // cases intentionally test arithmetic, not valid AABBs.
+                    for (int anomaly = 0; anomaly < 6; ++anomaly) {
+                        for (bool other_comparison_skips : {false, true}) {
+                            CAPTURE(cross);
+                            CAPTURE(anomaly);
+                            CAPTURE(other_comparison_skips);
+                            auto box = moving;
+                            auto input = obstacles;
+                            switch (anomaly) {
+                                case 0: box[cross] = nan; break;
+                                case 1: input[base + cross + 3] = nan; break;
+                                case 2:
+                                    box[cross] = inf;
+                                    input[base + cross + 3] = inf;
+                                    break;
+                                case 3: box[cross + 3] = nan; break;
+                                case 4: input[base + cross] = nan; break;
+                                case 5:
+                                    box[cross + 3] = inf;
+                                    input[base + cross] = inf;
+                                    break;
+                            }
+                            if (other_comparison_skips) {
+                                if (anomaly < 3) input[base + cross] = box[cross + 3] + 2.0;
+                                else input[base + cross + 3] = box[cross] - 2.0;
+                            }
+                            const double first = box[cross] - input[base + cross + 3];
+                            const double second = box[cross + 3] - input[base + cross];
+                            REQUIRE(std::isnan(anomaly < 3 ? first : second));
+                            const bool skip = first >= -1.0e-7 || second <= 1.0e-7;
+                            REQUIRE(skip == other_comparison_skips);
+                            const double expected = direction * (other_comparison_skips ? 1.0 : 0.5);
+                            check_fixture(axis, box, direction, input, expected, direction);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("collision: near-touching within epsilon clamps to gap") {

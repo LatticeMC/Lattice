@@ -3,6 +3,8 @@
 
 #include "world/entity/collision_sweep.hpp"
 
+#include <cmath>
+
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  include <arm_neon.h>
 #endif
@@ -22,15 +24,14 @@ inline float64x2_t gather2(const double* obstacles, std::size_t base,
     return v;
 }
 
-// Overlap with epsilon tolerance: overlap iff m_max - o_min > eps && o_max - m_min > eps
+// Preserve the scalar skip comparisons, including unordered differences.
 inline uint64x2_t overlap_mask(float64x2_t m_min, float64x2_t m_max,
                                float64x2_t o_min, float64x2_t o_max) noexcept {
     const float64x2_t eps = vdupq_n_f64(kCollisionEpsilon);
-    const float64x2_t gap1 = vsubq_f64(m_max, o_min);
-    const float64x2_t gap2 = vsubq_f64(o_max, m_min);
-    const uint64x2_t cmp1 = vcgtq_f64(gap1, eps);
-    const uint64x2_t cmp2 = vcgtq_f64(gap2, eps);
-    return vandq_u64(cmp1, cmp2);
+    const uint64x2_t first = vcgeq_f64(vsubq_f64(m_min, o_max),
+        vdupq_n_f64(-kCollisionEpsilon));
+    const uint64x2_t second = vcleq_f64(vsubq_f64(m_max, o_min), eps);
+    return veorq_u64(vorrq_u64(first, second), vdupq_n_u64(UINT64_MAX));
 }
 
 inline double clamp_axis_obstacle_scalar(int axis, const double* m,
@@ -63,6 +64,7 @@ double calc_max_offset_neon(int axis, const double* moving,
                             std::size_t obstacle_count) noexcept {
     if (!moving || axis < 0 || axis > 2 || !obstacles || obstacle_count == 0) return desired;
     if (desired == 0.0) return 0.0;
+    if (std::isnan(desired)) return desired;
 
     const int a1 = (axis + 1) % 3;
     const int a2 = (axis + 2) % 3;
@@ -119,9 +121,21 @@ double calc_max_offset_neon(int axis, const double* moving,
         r = l0 > l1 ? l0 : l1;
     }
 
+    // Touching zero or changing direction makes later clamps order-dependent.
+    if (moving_positive ? r <= 0.0 : r >= 0.0) {
+        r = desired;
+        for (std::size_t i = 0; i < obstacle_count; ++i) {
+            r = clamp_axis_obstacle_scalar(axis, moving, r,
+                                           obstacles + i * kCollisionAabbStride);
+            if (r == 0.0) break;
+        }
+        return r;
+    }
+
     for (std::size_t i = full * 2; i < obstacle_count; ++i) {
         r = clamp_axis_obstacle_scalar(axis, moving, r,
                                        obstacles + i * kCollisionAabbStride);
+        if (r == 0.0) break;
     }
     return r;
 }

@@ -3,6 +3,8 @@
 
 #include "world/entity/collision_sweep.hpp"
 
+#include <cmath>
+
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #else
@@ -16,11 +18,12 @@ namespace {
 [[nodiscard]] __mmask8 overlap_mask(__m512d m_min, __m512d m_max,
                                     __m512d o_min, __m512d o_max) noexcept {
     const __m512d epsilon = _mm512_set1_pd(kCollisionEpsilon);
+    // Preserve the scalar skip comparisons, including unordered differences.
     const __mmask8 first = _mm512_cmp_pd_mask(
-        _mm512_sub_pd(m_max, o_min), epsilon, _CMP_GT_OQ);
+        _mm512_sub_pd(m_min, o_max), _mm512_set1_pd(-kCollisionEpsilon), _CMP_GE_OQ);
     const __mmask8 second = _mm512_cmp_pd_mask(
-        _mm512_sub_pd(o_max, m_min), epsilon, _CMP_GT_OQ);
-    return first & second;
+        _mm512_sub_pd(m_max, o_min), epsilon, _CMP_LE_OQ);
+    return static_cast<__mmask8>(~(first | second));
 }
 
 template <bool SoA, bool HardwareGather>
@@ -82,6 +85,7 @@ double calc_max_offset_avx512_impl(int axis, const double* moving,
                                    std::size_t obstacle_count) noexcept {
     if (!moving || axis < 0 || axis > 2 || !obstacles || obstacle_count == 0) return desired;
     if (desired == 0.0) return 0.0;
+    if (std::isnan(desired)) return desired;
 
     const int a1 = (axis + 1) % 3;
     const int a2 = (axis + 2) % 3;
@@ -130,8 +134,19 @@ double calc_max_offset_avx512_impl(int axis, const double* moving,
             result = lanes[lane];
         }
     }
+    // Touching zero or changing direction makes later clamps order-dependent.
+    if (moving_positive ? result <= 0.0 : result >= 0.0) {
+        result = desired;
+        for (std::size_t i = 0; i < obstacle_count; ++i) {
+            result = clamp_axis_obstacle_scalar<SoA>(axis, moving, result, obstacles, i, obstacle_count);
+            if (result == 0.0) break;
+        }
+        return result;
+    }
+
     for (std::size_t i = full * 8; i < obstacle_count; ++i) {
         result = clamp_axis_obstacle_scalar<SoA>(axis, moving, result, obstacles, i, obstacle_count);
+        if (result == 0.0) break;
     }
     return result;
 }

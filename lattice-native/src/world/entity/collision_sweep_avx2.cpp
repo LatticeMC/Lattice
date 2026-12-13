@@ -3,8 +3,9 @@
 //
 // We re-use the scalar branch-and-test logic for adjust_movement: the
 // per-axis loop is short (3 iterations) and is dominated by the inner
-// calc_max_offset_avx2 SIMD batch. Bit-exact with the scalar reference
-// because the final reduction is associative-and-commutative min/max.
+// calc_max_offset_avx2 SIMD batch. Fixed-direction min/max reduction is valid
+// only while the result retains its initial sign. Zero or a sign change
+// requires replay in obstacle order to preserve scalar clamping semantics.
 
 #include "world/entity/collision_sweep.hpp"
 
@@ -23,17 +24,15 @@ namespace {
 // Lane-wise mask for the overlap test on a single cross axis.
 // Returns a __m256d with -1 in lanes where the moving box overlaps the
 // obstacle's interval (with epsilon tolerance), 0 otherwise.
-// Paper semantics: overlap iff m_max > o_min + eps && m_min < o_max - eps
+// Preserve the scalar skip comparisons, including unordered differences.
 inline __m256d overlap_mask(__m256d m_min, __m256d m_max,
                             __m256d o_min, __m256d o_max) noexcept {
     const __m256d eps = _mm256_set1_pd(kCollisionEpsilon);
-    // m_max - o_min > epsilon
-    const __m256d gap1 = _mm256_sub_pd(m_max, o_min);
-    const __m256d cmp1 = _mm256_cmp_pd(gap1, eps, _CMP_GT_OQ);
-    // o_max - m_min > epsilon
-    const __m256d gap2 = _mm256_sub_pd(o_max, m_min);
-    const __m256d cmp2 = _mm256_cmp_pd(gap2, eps, _CMP_GT_OQ);
-    return _mm256_and_pd(cmp1, cmp2);
+    const __m256d first = _mm256_cmp_pd(_mm256_sub_pd(m_min, o_max),
+        _mm256_set1_pd(-kCollisionEpsilon), _CMP_GE_OQ);
+    const __m256d second = _mm256_cmp_pd(_mm256_sub_pd(m_max, o_min), eps, _CMP_LE_OQ);
+    return _mm256_andnot_pd(_mm256_or_pd(first, second),
+        _mm256_castsi256_pd(_mm256_set1_epi64x(-1)));
 }
 
 template <bool SoA, bool HardwareGather>
@@ -95,6 +94,7 @@ double calc_max_offset_avx2_impl(int axis, const double* moving,
                                  std::size_t obstacle_count) noexcept {
     if (!moving || axis < 0 || axis > 2 || !obstacles || obstacle_count == 0) return desired;
     if (desired == 0.0) return 0.0;
+    if (std::isnan(desired)) return desired;
 
     const int a1 = (axis + 1) % 3;
     const int a2 = (axis + 2) % 3;
@@ -162,9 +162,20 @@ double calc_max_offset_avx2_impl(int axis, const double* moving,
         if (lanes[3] > r) r = lanes[3];
     }
 
+    // Touching zero or changing direction makes later clamps order-dependent.
+    if (moving_positive ? r <= 0.0 : r >= 0.0) {
+        r = desired;
+        for (std::size_t i = 0; i < obstacle_count; ++i) {
+            r = clamp_axis_obstacle_scalar<SoA>(axis, moving, r, obstacles, i, obstacle_count);
+            if (r == 0.0) break;
+        }
+        return r;
+    }
+
     // Scalar tail.
     for (std::size_t i = full * 4; i < obstacle_count; ++i) {
         r = clamp_axis_obstacle_scalar<SoA>(axis, moving, r, obstacles, i, obstacle_count);
+        if (r == 0.0) break;
     }
     return r;
 }
