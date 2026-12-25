@@ -5,6 +5,9 @@ import java.util.Arrays;
 public final class NativeEntityQuery {
     public static final int POSITION_STRIDE = 3;
     public static final int AABB_STRIDE = 6;
+    private static final int FFM_SORTED_MIN_CANDIDATES = 512;
+    private static final int FFM_SORTED_MAX_CANDIDATES = 1024;
+    private static final int BACKEND_UNAVAILABLE = -1;
     private static volatile boolean countedNativeQueryUnavailable;
 
     private NativeEntityQuery() {}
@@ -147,26 +150,24 @@ public final class NativeEntityQuery {
         final int[] outputIds = new int[outputCapacity];
         final double[] outputDistances = sortByDistance ? new double[outputCapacity * 2] : null;
         final int count;
-        if (LatticeNative.isLoaded()) {
-            count = nativeQuery(
-                    queryMinX, queryMinY, queryMinZ,
-                    queryMaxX, queryMaxY, queryMaxZ,
+        final boolean loaded = LatticeNative.isLoaded();
+        final ForeignQuery foreign = loaded ? availableForeignQuery() : null;
+        if (foreign != null && preferFfm(entityIds.length, sortByDistance, maxResults, outputCapacity)) {
+            count = foreign.query(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                    entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityIds.length,
+                    allowedTypeIds, predicateKind.nativeId, excludedEntityId, sortByDistance, maxResults,
+                    refX, refY, refZ, outputIds, outputDistances);
+        } else if (foreign == null && loaded) {
+            count = nativeQuery(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
                     entityIds, entityTypeIds, positions, aabbs, alive, spectator,
-                    allowedTypeIds,
-                    predicateKind.nativeId, excludedEntityId,
-                    sortByDistance, maxResults,
-                    refX, refY, refZ,
-                    outputIds, outputDistances);
+                    allowedTypeIds, predicateKind.nativeId, excludedEntityId, sortByDistance, maxResults,
+                    refX, refY, refZ, outputIds, outputDistances);
         } else {
-            LatticeNative.logFallbackOnce("entity_query", "native entity query unavailable");
-            count = javaQuery(
-                    queryMinX, queryMinY, queryMinZ,
-                    queryMaxX, queryMaxY, queryMaxZ,
-                    entityIds, entityTypeIds, positions, aabbs, alive, spectator,
-                    allowedTypeIds, predicateKind, excludedEntityId,
-                    sortByDistance, maxResults,
-                    refX, refY, refZ,
-                    outputIds, outputDistances);
+            if (!loaded) LatticeNative.logFallbackOnce("entity_query", "native entity query unavailable");
+            count = javaQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                    entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityIds.length,
+                    allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+                    refX, refY, refZ, outputIds, outputDistances);
         }
         return count == outputIds.length ? outputIds : Arrays.copyOf(outputIds, count);
     }
@@ -188,7 +189,16 @@ public final class NativeEntityQuery {
                 predicateKind, sortByDistance, maxResults, outputIds, outputDistances);
         if (entityCount == 0 || outputIds.length == 0) return 0;
         if (LatticeNative.isLoaded()) {
-            if (!countedNativeQueryUnavailable) {
+            ForeignQuery foreign = availableForeignQuery();
+            if (foreign != null && preferFfm(entityCount, sortByDistance, maxResults, outputIds.length)
+                    && outputIds != entityIds && outputIds != entityTypeIds && outputIds != allowedTypeIds
+                    && outputDistances != positions && outputDistances != aabbs) {
+                return foreign.query(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                        entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                        allowedTypeIds, predicateKind.nativeId, excludedEntityId, sortByDistance, maxResults,
+                        refX, refY, refZ, outputIds, outputDistances);
+            }
+            if (foreign == null && !countedNativeQueryUnavailable) {
                 try {
                     return nativeQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
                             entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
@@ -206,6 +216,71 @@ public final class NativeEntityQuery {
                 entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
                 allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
                 refX, refY, refZ, outputIds, outputDistances);
+    }
+
+    // Same inputs as nativeQueryCounted for backend comparisons. -1 means the requested backend is absent.
+    static int queryJniCounted(double queryMinX, double queryMinY, double queryMinZ,
+                               double queryMaxX, double queryMaxY, double queryMaxZ,
+                               int[] entityIds, int[] entityTypeIds, double[] positions, double[] aabbs,
+                               boolean[] alive, boolean[] spectator, int entityCount,
+                               int[] allowedTypeIds, int predicateKind, int excludedEntityId,
+                               boolean sortByDistance, int maxResults, double refX, double refY, double refZ,
+                               int[] outputIds, double[] outputDistances) {
+        if (!isAvailable()) return BACKEND_UNAVAILABLE;
+        try {
+            return nativeQueryCounted(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                    entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                    allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+                    refX, refY, refZ, outputIds, outputDistances);
+        } catch (UnsatisfiedLinkError absentSymbol) {
+            return BACKEND_UNAVAILABLE;
+        }
+    }
+
+    static int queryFfmCounted(double queryMinX, double queryMinY, double queryMinZ,
+                               double queryMaxX, double queryMaxY, double queryMaxZ,
+                               int[] entityIds, int[] entityTypeIds, double[] positions, double[] aabbs,
+                               boolean[] alive, boolean[] spectator, int entityCount,
+                               int[] allowedTypeIds, int predicateKind, int excludedEntityId,
+                               boolean sortByDistance, int maxResults, double refX, double refY, double refZ,
+                               int[] outputIds, double[] outputDistances) {
+        if (!isAvailable()) return BACKEND_UNAVAILABLE;
+        ForeignQuery foreign = availableForeignQuery();
+        if (foreign == null) return BACKEND_UNAVAILABLE;
+        requireEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator);
+        validateEntityColumnSizes(entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount, maxResults);
+        validateQueryOutputs(sortByDistance, outputIds, outputDistances);
+        return foreign.query(queryMinX, queryMinY, queryMinZ, queryMaxX, queryMaxY, queryMaxZ,
+                entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
+                allowedTypeIds, predicateKind, excludedEntityId, sortByDistance, maxResults,
+                refX, refY, refZ, outputIds, outputDistances);
+    }
+
+    private static ForeignQuery availableForeignQuery() {
+        ForeignQuery foreign = Foreign.QUERY;
+        return foreign != null && foreign.isAvailable() ? foreign : null;
+    }
+
+    static boolean preferFfm(int entityCount, boolean sortByDistance, int maxResults, int outputCapacity) {
+        // Larger reusable output arrays increase native scratch even when the populated prefix is unchanged.
+        return sortByDistance && entityCount >= FFM_SORTED_MIN_CANDIDATES && entityCount <= FFM_SORTED_MAX_CANDIDATES
+                && outputCapacity == entityCount && (maxResults == 0 || maxResults >= entityCount);
+    }
+
+    interface ForeignQuery {
+        boolean isAvailable();
+
+        int query(double queryMinX, double queryMinY, double queryMinZ,
+                  double queryMaxX, double queryMaxY, double queryMaxZ,
+                  int[] entityIds, int[] entityTypeIds, double[] positions, double[] aabbs,
+                  boolean[] alive, boolean[] spectator, int entityCount,
+                  int[] allowedTypeIds, int predicateKind, int excludedEntityId,
+                  boolean sortByDistance, int maxResults, double refX, double refY, double refZ,
+                  int[] outputIds, double[] outputDistances);
+    }
+
+    private static final class Foreign {
+        private static final ForeignQuery QUERY = EntityForeign.load(ForeignQuery.class, "QueryFfm");
     }
 
     public static int javaQuery(double queryMinX, double queryMinY, double queryMinZ,
@@ -313,6 +388,10 @@ public final class NativeEntityQuery {
                                        int maxResults, int[] outputIds, double[] outputDistances) {
         validateEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator, entityCount,
                 predicateKind, maxResults);
+        validateQueryOutputs(sortByDistance, outputIds, outputDistances);
+    }
+
+    private static void validateQueryOutputs(boolean sortByDistance, int[] outputIds, double[] outputDistances) {
         if (outputIds == null) throw new IllegalArgumentException("null output ids");
         if (sortByDistance && outputDistances == null) {
             throw new IllegalArgumentException("null sorted distances");
@@ -335,11 +414,22 @@ public final class NativeEntityQuery {
                                               double[] positions, double[] aabbs,
                                               boolean[] alive, boolean[] spectator, int count,
                                               PredicateKind predicateKind, int maxResults) {
+        requireEntityColumns(entityIds, entityTypeIds, positions, aabbs, alive, spectator);
+        if (predicateKind == null) throw new IllegalArgumentException("null predicate kind");
+        validateEntityColumnSizes(entityIds, entityTypeIds, positions, aabbs, alive, spectator, count, maxResults);
+    }
+
+    private static void requireEntityColumns(int[] entityIds, int[] entityTypeIds, double[] positions, double[] aabbs,
+                                             boolean[] alive, boolean[] spectator) {
         if (entityIds == null || entityTypeIds == null || positions == null || aabbs == null
                 || alive == null || spectator == null) {
             throw new IllegalArgumentException("null entity arrays");
         }
-        if (predicateKind == null) throw new IllegalArgumentException("null predicate kind");
+    }
+
+    private static void validateEntityColumnSizes(int[] entityIds, int[] entityTypeIds,
+                                                  double[] positions, double[] aabbs,
+                                                  boolean[] alive, boolean[] spectator, int count, int maxResults) {
         if (maxResults < 0) throw new IllegalArgumentException("negative max results");
         if (count < 0) throw new IllegalArgumentException("negative entity count");
         if (entityIds.length < count || entityTypeIds.length < count || alive.length < count || spectator.length < count

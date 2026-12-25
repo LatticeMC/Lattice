@@ -613,6 +613,7 @@ target_sources(lattice PRIVATE
     src/world/entity/entity_query.cpp
     src/world/entity/collision_sweep.cpp
     src/world/entity/los.cpp
+    src/world/entity/entity_query_foreign.cpp
     src/world/entity/pathfinder.cpp
     src/world/entity/biological_ai.cpp
     src/world/entity/brain_eligibility.cpp

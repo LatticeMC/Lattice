@@ -241,6 +241,11 @@ val buildLatticeNative by tasks.registering(Exec::class) {
 }
 
 project(":lattice-server") {
+    if (providers.gradleProperty("latticeJavaVersion").map(String::toInt).getOrElse(21) >= 25) {
+        extensions.getByType<SourceSetContainer>().named("main") {
+            java.srcDir("src/main/java25")
+        }
+    }
     tasks.withType<Test> {
         systemProperty("lattice.nativePaletteOpsMinCount", "0")
     }

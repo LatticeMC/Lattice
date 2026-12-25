@@ -7,6 +7,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class LatticeNative {
+    // Snapshot before logger initialization: JLine can load native code in warn mode.
+    private static final boolean ENTITY_FFM_ALLOWED = Runtime.version().feature() >= 25
+        && EntityForeign.isNativeAccessEnabled()
+        && !Boolean.getBoolean("lattice.disableEntityFfm");
     private static final Logger LOGGER = LoggerFactory.getLogger("LatticeNative");
     private static final boolean DISABLED = Boolean.getBoolean("lattice.disable");
     public static final boolean VERIFY = Boolean.getBoolean("lattice.verify");
@@ -46,6 +50,7 @@ public final class LatticeNative {
     }
 
     public static boolean isLoaded() { return loaded; }
+    static boolean isEntityFfmAllowed() { return ENTITY_FFM_ALLOWED; }
     public static boolean isUnavailable() { return loadFailed; }
     public static String failureReason() { return failureReason; }
     public static String cpuSummary() { return safeCpuSummary(); }

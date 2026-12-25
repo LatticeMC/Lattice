@@ -1,5 +1,16 @@
 gradle.projectsEvaluated {
     def server = gradle.rootProject.project(':lattice-server')
+    server.tasks.named('test', Test) {
+        def requireFfm = server.hasProperty('entityQueryRequireFfm')
+        jvmArgs '--enable-native-access=ALL-UNNAMED'
+        if (requireFfm) {
+            jvmArgs '--illegal-native-access=deny', '-Dnet.bytebuddy.experimental=true'
+        }
+        systemProperty 'lattice.test.requireEntityQueryFfm', requireFfm.toString()
+        systemProperty 'lattice.native.path', gradle.rootProject.file('build/lattice-native/lattice.dll').absolutePath
+        systemProperty 'lattice.native.download', 'false'
+        useJUnitPlatform { excludeEngines 'junit-platform-suite' }
+    }
     server.tasks.register('entityQueryAuditBenchmark', JavaExec) {
         dependsOn server.tasks.named('testClasses')
         classpath = server.sourceSets.test.runtimeClasspath
