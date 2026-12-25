@@ -23,6 +23,10 @@ CPU = "jdk.ExecutionSample"
 EXPECTED = {("A", "stable"): 970, ("A", "churn"): 978,
             ("B", "stable"): 864, ("B", "churn"): 888}
 TARGETS = {
+    "Reference2ReferenceOpenHashMap.get": re.compile(
+        r"^it\.unimi\.dsi\.fastutil\.objects\.Reference2ReferenceOpenHashMap\.get\("),
+    "PoiCompetitorScan": re.compile(
+        r"^net\.minecraft\.world\.entity\.ai\.behavior\.PoiCompetitorScan\."),
     "BehaviorBuilder$1.trigger": re.compile(
         r"^net\.minecraft\.world\.entity\.ai\.behavior\.declarative\.BehaviorBuilder\$1\.trigger\("),
     "Brain.tickEachRunningBehavior": re.compile(
