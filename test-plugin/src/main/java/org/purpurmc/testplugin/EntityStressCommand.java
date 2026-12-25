@@ -17,8 +17,10 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Ageable;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Mob;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.entity.CreatureSpawnEvent;
@@ -61,6 +63,10 @@ final class EntityStressCommand extends Command {
     private static final int PHASE_CHUNKS = 0;
     private static final int PHASE_ZOMBIES = 1;
     private static final int PHASE_VILLAGERS = 2;
+    private static final int PHASE_ANIMALS = 3;
+    private static final EntityType[] FARM_ANIMAL_TYPES = {
+        EntityType.COW, EntityType.SHEEP, EntityType.PIG, EntityType.CHICKEN
+    };
 
     private final JavaPlugin plugin;
     private final List<Entity> entities = new ArrayList<>();
@@ -80,6 +86,7 @@ final class EntityStressCommand extends Command {
     private int minChunkZ;
     private int targetZombies;
     private int targetVillagers;
+    private int targetAnimals;
     private int teleportTicks;
     private Integer targetCramming;
     private Boolean targetMobGriefing;
@@ -88,6 +95,7 @@ final class EntityStressCommand extends Command {
     private long holdSeconds;
     private int spawnedZombies;
     private int spawnedVillagers;
+    private int spawnedAnimals;
 
     private int phase;
     private int phaseIndex;
@@ -113,7 +121,7 @@ final class EntityStressCommand extends Command {
             "/entitystress <start|status|stop> "
                 + "[zombies=2000] [villagers=1000] [chunkSide=24] [holdSeconds=300] "
                 + "[teleportTicks=0] [spread|cluster|cluster-ai|cluster-static] "
-                + "[maxCramming] [mobGriefing=true|false] [pickupItems=true|false]",
+                + "[maxCramming] [mobGriefing=true|false] [pickupItems=true|false] [animals=0]",
             Collections.emptyList()
         );
         this.plugin = plugin;
@@ -142,7 +150,7 @@ final class EntityStressCommand extends Command {
     }
 
     private boolean start(final CommandSender sender, final String[] args) {
-        if (args.length > 10) {
+        if (args.length > 11) {
             sender.sendMessage(this.getUsage());
             return false;
         }
@@ -159,8 +167,10 @@ final class EntityStressCommand extends Command {
             ? parseBoolean(args[8], "mobGriefing")
             : null;
         final boolean pickupItems = args.length >= 10 && parseBoolean(args[9], "pickupItems");
+        final int animals = args.length >= 11 ? nonNegativeInt(args[10], "animals") : 0;
 
-        if (zombies > MAX_ENTITIES || requestedVillagers > MAX_ENTITIES) {
+        if (zombies > MAX_ENTITIES || requestedVillagers > MAX_ENTITIES || animals > MAX_ENTITIES
+            || (long) zombies + requestedVillagers + animals > MAX_ENTITIES) {
             throw new IllegalArgumentException("entity counts must be <= " + MAX_ENTITIES);
         }
         if (side > MAX_CHUNK_SIDE) {
@@ -182,6 +192,7 @@ final class EntityStressCommand extends Command {
         this.world = this.plugin.getServer().getWorlds().getFirst();
         this.targetZombies = zombies;
         this.targetVillagers = requestedVillagers;
+        this.targetAnimals = animals;
         this.chunkSide = side;
         this.holdSeconds = hold;
         this.teleportTicks = teleport;
@@ -193,6 +204,7 @@ final class EntityStressCommand extends Command {
         this.villagerAiEnabled = layout.equals("cluster-ai");
         this.spawnedZombies = 0;
         this.spawnedVillagers = 0;
+        this.spawnedAnimals = 0;
         this.phase = PHASE_CHUNKS;
         this.phaseIndex = 0;
         this.prepared = false;
@@ -208,6 +220,7 @@ final class EntityStressCommand extends Command {
         sender.sendMessage(
             "Entitystress preparing: zombies=" + zombies
                 + " villagers=" + requestedVillagers
+                + " animals=" + animals + " (cow/sheep/pig/chicken mix)"
                 + " chunkSquare=" + side + "x" + side + " (" + ((long) side * side) + " chunks)"
                 + " holdSeconds=" + hold
                 + " teleportTicks=" + teleport
@@ -250,10 +263,19 @@ final class EntityStressCommand extends Command {
                 }
                 default -> {
                     if (this.phaseIndex >= this.targetVillagers) {
-                        this.finishPreparation();
+                        this.phase = PHASE_ANIMALS;
+                        this.phaseIndex = 0;
                         return;
                     }
                     this.spawnVillager();
+                    this.phaseIndex++;
+                }
+                case PHASE_ANIMALS -> {
+                    if (this.phaseIndex >= this.targetAnimals) {
+                        this.finishPreparation();
+                        return;
+                    }
+                    this.spawnFarmAnimal(this.phaseIndex);
                     this.phaseIndex++;
                 }
             }
@@ -281,6 +303,7 @@ final class EntityStressCommand extends Command {
         this.plugin.getServer().broadcastMessage(
             "Entitystress started: zombies=" + this.spawnedZombies
                 + " villagers=" + this.spawnedVillagers
+                + " animals=" + this.spawnedAnimals
                 + " chunks=" + this.ticketedChunks.size()
                 + " holdSeconds=" + this.holdSeconds
         );
@@ -389,6 +412,27 @@ final class EntityStressCommand extends Command {
         this.spawnedVillagers++;
     }
 
+    private void spawnFarmAnimal(final int index) {
+        final EntityType type = FARM_ANIMAL_TYPES[index % FARM_ANIMAL_TYPES.length];
+        final Location location = this.clusteredVillagers
+            ? this.clusterLocation(index, this.targetAnimals)
+            : this.locationFor(index);
+        final Entity entity = this.world.spawnEntity(location, type, CreatureSpawnEvent.SpawnReason.CUSTOM);
+        if (!(entity instanceof Ageable animal) || !(entity instanceof Mob mob)) {
+            entity.remove();
+            throw new IllegalStateException(type + " spawn did not create an adult-capable mob");
+        }
+        animal.setAdult();
+        animal.setInvulnerable(true);
+        mob.setRemoveWhenFarAway(false);
+        if (this.pickupItems) {
+            mob.setCanPickupItems(true);
+        }
+        this.entities.add(animal);
+        this.workloadEntityIds.add(animal.getUniqueId());
+        this.spawnedAnimals++;
+    }
+
     private Location locationFor(final int index) {
         // Spread deterministically across the chunk square, one entity per
         // chunk before wrapping around, so the load is even rather than
@@ -408,7 +452,11 @@ final class EntityStressCommand extends Command {
     }
 
     private Location clusterLocation(final int index) {
-        final int width = Math.max(1, (int) Math.ceil(Math.sqrt(this.targetVillagers)));
+        return this.clusterLocation(index, this.targetVillagers);
+    }
+
+    private Location clusterLocation(final int index, final int population) {
+        final int width = Math.max(1, (int) Math.ceil(Math.sqrt(population)));
         final double x = this.world.getSpawnLocation().getX() + (index % width - width / 2.0D) * 0.25D;
         final double z = this.world.getSpawnLocation().getZ() + (index / width - width / 2.0D) * 0.25D;
         final Location location = new Location(this.world, x, 0.0D, z);
@@ -517,6 +565,7 @@ final class EntityStressCommand extends Command {
         this.running = false;
         this.spawnedZombies = 0;
         this.spawnedVillagers = 0;
+        this.spawnedAnimals = 0;
         this.phase = PHASE_CHUNKS;
         this.phaseIndex = 0;
         this.targetCramming = null;
@@ -541,6 +590,8 @@ final class EntityStressCommand extends Command {
             + " spawnedZombies=" + this.spawnedZombies
             + " targetVillagers=" + this.targetVillagers
             + " spawnedVillagers=" + this.spawnedVillagers
+            + " targetAnimals=" + this.targetAnimals
+            + " spawnedAnimals=" + this.spawnedAnimals
             + " live=" + this.liveCount()
             + this.benchmarkPopulationStatus()
             + " worldEntities=" + (this.world == null ? 0 : this.world.getEntityCount())
@@ -559,7 +610,8 @@ final class EntityStressCommand extends Command {
         return switch (this.phase) {
             case PHASE_CHUNKS -> "chunks";
             case PHASE_ZOMBIES -> "zombies";
-            default -> "villagers";
+            case PHASE_VILLAGERS -> "villagers";
+            default -> "animals";
         };
     }
 
@@ -632,6 +684,10 @@ final class EntityStressCommand extends Command {
     String benchmarkPopulationStatus() {
         return " liveZombies=" + this.liveCount(EntityType.ZOMBIE)
             + " liveVillagers=" + this.liveCount(EntityType.VILLAGER)
+            + " liveCows=" + this.liveCount(EntityType.COW)
+            + " liveSheep=" + this.liveCount(EntityType.SHEEP)
+            + " livePigs=" + this.liveCount(EntityType.PIG)
+            + " liveChickens=" + this.liveCount(EntityType.CHICKEN)
             + " removals=" + this.removalSummary();
     }
 
