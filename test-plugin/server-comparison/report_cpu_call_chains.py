@@ -33,6 +33,8 @@ TARGETS = {
         r"^net\.minecraft\.world\.entity\.ai\.behavior\.declarative\.MemoryCondition\$Absent\."),
     "NativeGoalQuerySupport": re.compile(r"^com\.latticemc\.lattice\.bridge\.NativeGoalQuerySupport\."),
     "NativeEntityQuery": re.compile(r"^com\.latticemc\.lattice\.nativelib\.NativeEntityQuery\."),
+    "ConcurrentLong2ReferenceChainedHashTable.getNode": re.compile(
+        r"^ca\.spottedleaf\.concurrentutil\.map\.ConcurrentLong2ReferenceChainedHashTable\.getNode\("),
     "BehaviorBuilder$1.trigger": re.compile(
         r"^net\.minecraft\.world\.entity\.ai\.behavior\.declarative\.BehaviorBuilder\$1\.trigger\("),
     "Brain.tickEachRunningBehavior": re.compile(
