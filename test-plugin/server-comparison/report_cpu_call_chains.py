@@ -27,6 +27,12 @@ TARGETS = {
         r"^it\.unimi\.dsi\.fastutil\.objects\.Reference2ReferenceOpenHashMap\.get\("),
     "PoiCompetitorScan": re.compile(
         r"^net\.minecraft\.world\.entity\.ai\.behavior\.PoiCompetitorScan\."),
+    "YieldJobSite": re.compile(
+        r"^net\.minecraft\.world\.entity\.ai\.behavior\.YieldJobSite(?:\$[^.]*)?\."),
+    "MemoryCondition$Absent": re.compile(
+        r"^net\.minecraft\.world\.entity\.ai\.behavior\.declarative\.MemoryCondition\$Absent\."),
+    "NativeGoalQuerySupport": re.compile(r"^com\.latticemc\.lattice\.bridge\.NativeGoalQuerySupport\."),
+    "NativeEntityQuery": re.compile(r"^com\.latticemc\.lattice\.nativelib\.NativeEntityQuery\."),
     "BehaviorBuilder$1.trigger": re.compile(
         r"^net\.minecraft\.world\.entity\.ai\.behavior\.declarative\.BehaviorBuilder\$1\.trigger\("),
     "Brain.tickEachRunningBehavior": re.compile(
