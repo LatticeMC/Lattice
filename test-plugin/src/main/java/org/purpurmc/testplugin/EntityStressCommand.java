@@ -1,9 +1,15 @@
 package org.purpurmc.testplugin;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -11,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
 import java.util.UUID;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Chunk;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
@@ -21,6 +28,7 @@ import org.bukkit.entity.Ageable;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Mob;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.entity.CreatureSpawnEvent;
@@ -59,6 +67,8 @@ final class EntityStressCommand extends Command {
     private static final int MAX_HOLD_SECONDS = 86_400;
     private static final int PREPARE_BATCH = 48;
     private static final long TICKS_PER_SECOND = 20L;
+    // Leave space for the console line ending in a single 4096-character RCON reply.
+    private static final int MAX_CENSUS_REPLY_LENGTH = 4094;
 
     private static final int PHASE_CHUNKS = 0;
     private static final int PHASE_ZOMBIES = 1;
@@ -102,6 +112,7 @@ final class EntityStressCommand extends Command {
 
     private boolean prepared;
     private boolean running;
+    private UUID batchId;
     private long startedAtNanos;
     private java.util.Random seededRandom;
 
@@ -118,7 +129,7 @@ final class EntityStressCommand extends Command {
         super(
             "entitystress",
             "Runs a fixed-shape entity workload and cleans up automatically",
-            "/entitystress <start|status|stop> "
+            "/entitystress <start|status|census|stop> "
                 + "[zombies=2000] [villagers=1000] [chunkSide=24] [holdSeconds=300] "
                 + "[teleportTicks=0] [spread|cluster|cluster-ai|cluster-static] "
                 + "[maxCramming] [mobGriefing=true|false] [pickupItems=true|false] [animals=0]",
@@ -137,6 +148,7 @@ final class EntityStressCommand extends Command {
             return switch (args[0].toLowerCase(Locale.ROOT)) {
                 case "start" -> this.start(sender, args);
                 case "status" -> this.status(sender);
+                case "census" -> this.census(sender);
                 case "stop" -> this.stop(sender);
                 default -> {
                     sender.sendMessage(this.getUsage());
@@ -185,6 +197,7 @@ final class EntityStressCommand extends Command {
         }
 
         this.stopInternal();
+        this.batchId = UUID.randomUUID();
 
         final Long seed = Long.getLong("lattice.entityStressSeed");
         this.seededRandom = seed == null ? null : new java.util.Random(seed);
@@ -342,6 +355,11 @@ final class EntityStressCommand extends Command {
         return true;
     }
 
+    private boolean census(final CommandSender sender) {
+        sender.sendMessage(this.census());
+        return true;
+    }
+
     void shutdown() {
         this.stopInternal();
     }
@@ -352,7 +370,7 @@ final class EntityStressCommand extends Command {
         final int cx = this.minChunkX + (index % this.chunkSide);
         final int cz = this.minChunkZ + (index / this.chunkSide);
         final Chunk chunk = this.world.getChunkAt(cx, cz);
-        final long key = (((long) chunk.getX()) << 32) ^ (chunk.getZ() & 0xffffffffL);
+        final long key = chunkKey(chunk.getX(), chunk.getZ());
         if (this.ticketedChunkKeys.add(key)) {
             // Tickets are keyed by plugin. Only remove a ticket this workload
             // actually added, preserving an already-registered one.
@@ -561,6 +579,7 @@ final class EntityStressCommand extends Command {
         this.restoreGameRules();
 
         this.world = null;
+        this.batchId = null;
         this.prepared = false;
         this.running = false;
         this.spawnedZombies = 0;
@@ -575,6 +594,190 @@ final class EntityStressCommand extends Command {
     }
 
     // ----------------------------------------------------------------- report
+
+    /**
+     * This is intentionally a command-time snapshot. It must be called outside
+     * the caller's timed window; it does not schedule work or load chunks.
+     */
+    private String census() {
+        if (!this.prepared || !this.running || this.prepareTask != null || this.world == null || this.batchId == null) {
+            return "entitystress census valid=false failure=no_prepared_batch";
+        }
+        if (this.targetZombies != 0 || this.targetVillagers != 0 || this.targetAnimals < FARM_ANIMAL_TYPES.length) {
+            return "entitystress census valid=false failure=not_pure_mix";
+        }
+        try {
+            if (!this.outsideMeasurementWindow()) {
+                return "entitystress census valid=false failure=measurement_window_or_unknown";
+            }
+            final UUID batch = this.batchId;
+            final int trackedBefore = this.entities.size();
+            final Set<UUID> workloadIdsBefore = new HashSet<>(this.workloadEntityIds);
+            final long gameTime = this.world.getGameTime();
+            final int expected = this.targetAnimals;
+            final EnumMap<EntityType, int[]> typeStats = new EnumMap<>(EntityType.class);
+            for (int typeIndex = 0; typeIndex < FARM_ANIMAL_TYPES.length; typeIndex++) {
+                final int expectedType = this.targetAnimals / FARM_ANIMAL_TYPES.length
+                    + (typeIndex < this.targetAnimals % FARM_ANIMAL_TYPES.length ? 1 : 0);
+                typeStats.put(FARM_ANIMAL_TYPES[typeIndex], new int[] {expectedType, 0, 0, 0, 0});
+            }
+
+            final List<Entity> snapshot = new ArrayList<>(this.entities);
+            snapshot.sort(Comparator.comparing(Entity::getUniqueId));
+            // The cleanup list excludes pre-existing tickets. Inspect live chunk handles instead.
+            final Map<Long, ChunkCensusState> loadedChunks = new HashMap<>();
+            for (final Chunk chunk : this.world.getLoadedChunks()) {
+                final int x = chunk.getX();
+                final int z = chunk.getZ();
+                if (!this.isTargetChunk(x, z) || !this.world.isChunkLoaded(x, z)) continue;
+                final boolean ticketed = chunk.getPluginChunkTickets().contains(this.plugin);
+                loadedChunks.put(chunkKey(x, z), new ChunkCensusState(ticketed, chunk.getLoadLevel()));
+            }
+            final long actualPluginTicketedTargetChunks = loadedChunks.values().stream().filter(ChunkCensusState::ticketed).count();
+            final Set<UUID> observedIds = new HashSet<>();
+            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            int unexpectedTypes = 0;
+            int sameWorldEntities = 0;
+            int entityChunksInTarget = 0;
+            int entityChunksLoaded = 0;
+            int entityChunksEntityTicking = 0;
+            int entityChunksPluginTicketed = 0;
+            final UUID censusWorldId = this.world.getUID();
+            int live = 0;
+            for (final Entity entity : snapshot) {
+                final UUID id = entity.getUniqueId();
+                observedIds.add(id);
+                final EntityType type = entity.getType();
+                final String row = id + "/" + type.name().toLowerCase(Locale.ROOT) + "/" + (entity.getTicksLived() - gameTime) + "\n";
+                digest.update(row.getBytes(StandardCharsets.UTF_8));
+                final int[] stats = typeStats.get(type);
+                if (stats == null) unexpectedTypes++;
+                if (!entity.isValid() || entity.isDead()) continue;
+                live++;
+                if (stats != null) {
+                    stats[1]++;
+                    if (entity instanceof Ageable ageable && ageable.isAdult()) stats[2]++;
+                    if (entity instanceof Mob mob) {
+                        if (mob.hasAI()) stats[3]++;
+                        if (mob.isAware()) stats[4]++;
+                    }
+                }
+                final Location position = entity.getLocation();
+                position.checkFinite();
+                if (!censusWorldId.equals(entity.getWorld().getUID()) || !censusWorldId.equals(position.getWorld().getUID())) continue;
+                sameWorldEntities++;
+                final int x = position.getBlockX() >> 4;
+                final int z = position.getBlockZ() >> 4;
+                if (!this.isTargetChunk(x, z)) continue;
+                entityChunksInTarget++;
+                final ChunkCensusState state = loadedChunks.get(chunkKey(x, z));
+                if (state == null) continue;
+                entityChunksLoaded++;
+                if (state.level() == Chunk.LoadLevel.ENTITY_TICKING) entityChunksEntityTicking++;
+                if (state.ticketed()) entityChunksPluginTicketed++;
+            }
+
+            final List<Player> players = new ArrayList<>(this.plugin.getServer().getOnlinePlayers());
+            players.sort(Comparator.comparing(Player::getUniqueId));
+            final StringBuilder observersSummary = new StringBuilder();
+            boolean sameWorldObserver = false;
+            for (final Player player : players) {
+                final Location position = player.getLocation();
+                position.checkFinite();
+                final UUID playerWorldId = player.getWorld().getUID();
+                if (!playerWorldId.equals(position.getWorld().getUID())) {
+                    return "entitystress census valid=false failure=observer_world_mismatch";
+                }
+                if (censusWorldId.equals(playerWorldId)) sameWorldObserver = true;
+                if (observersSummary.length() > 0) observersSummary.append('|');
+                observersSummary.append(player.getUniqueId()).append(',')
+                    .append(playerWorldId).append(',')
+                    .append(position.getX()).append(',').append(position.getY()).append(',').append(position.getZ());
+            }
+
+            final boolean sameBatch = batch.equals(this.batchId) && this.running && this.prepared
+                && trackedBefore == this.entities.size() && workloadIdsBefore.equals(this.workloadEntityIds)
+                && observedIds.equals(workloadIdsBefore) && observedIds.size() == snapshot.size();
+            final boolean typeCountsValid = typeStats.values().stream().allMatch(values ->
+                values[0] > 0 && values[0] == values[1] && values[1] == values[2]
+                    && values[2] == values[3] && values[3] == values[4]
+            );
+            final boolean entityPlacementValid = entityChunksInTarget == expected
+                && entityChunksLoaded == expected
+                && entityChunksEntityTicking == expected
+                && entityChunksPluginTicketed == expected;
+            final long targetChunks = (long) this.chunkSide * this.chunkSide;
+            final boolean valid = sameBatch && trackedBefore == expected && live == expected
+                && loadedChunks.size() == targetChunks && actualPluginTicketedTargetChunks == targetChunks
+                && sameWorldEntities == expected && unexpectedTypes == 0
+                && typeCountsValid && entityPlacementValid && sameWorldObserver && this.removals.isEmpty();
+            final StringBuilder typesSummary = new StringBuilder();
+            for (final EntityType type : FARM_ANIMAL_TYPES) {
+                if (typesSummary.length() > 0) typesSummary.append('|');
+                final int[] values = typeStats.get(type);
+                typesSummary.append(type.name().toLowerCase(Locale.ROOT))
+                    .append(',').append(values[0]).append(',').append(values[1])
+                    .append(',').append(values[2]).append(',').append(values[3]).append(',').append(values[4]);
+            }
+            final String report = "entitystress census valid=" + valid
+                + " batch=" + batch
+                + " typeFields=type,target,live,adult,ai,aware"
+                + " world=" + censusWorldId
+                + " gameTime=" + gameTime
+                + " expected=" + expected
+                + " trackedBefore=" + trackedBefore
+                + " trackedAfter=" + this.entities.size()
+                + " live=" + live
+                + " sameBatch=" + sameBatch
+                + " types=" + typesSummary
+                + " ageDigest=" + HexFormat.of().formatHex(digest.digest())
+                + " targetChunks=" + targetChunks
+                + " loadedTargetChunks=" + loadedChunks.size()
+                + " actualPluginTicketedTargetChunks=" + actualPluginTicketedTargetChunks
+                + " entityChunksTarget=" + entityChunksInTarget
+                + " entityChunksLoaded=" + entityChunksLoaded
+                + " entityChunksEntityTicking=" + entityChunksEntityTicking
+                + " entityChunksPluginTicketed=" + entityChunksPluginTicketed
+                + " unexpectedTypes=" + unexpectedTypes
+                + " sameWorldEntities=" + sameWorldEntities
+                + " sameWorldObserver=" + sameWorldObserver
+                + " observers=" + observersSummary
+                + " removals=" + this.removalSummary();
+            return report.length() <= MAX_CENSUS_REPLY_LENGTH
+                ? report
+                : "entitystress census valid=false failure=response_too_long";
+        } catch (final RuntimeException | NoSuchAlgorithmException exception) {
+            this.plugin.getLogger().log(Level.WARNING, "Entitystress census failed", exception);
+            return "entitystress census valid=false batch=" + this.batchId
+                + " failure=" + exception.getClass().getSimpleName();
+        }
+    }
+
+    private boolean isTargetChunk(final int chunkX, final int chunkZ) {
+        return chunkX >= this.minChunkX && chunkX < this.minChunkX + this.chunkSide
+            && chunkZ >= this.minChunkZ && chunkZ < this.minChunkZ + this.chunkSide;
+    }
+
+    private record ChunkCensusState(boolean ticketed, Chunk.LoadLevel level) {}
+
+    private boolean outsideMeasurementWindow() {
+        final var server = this.plugin.getServer();
+        final String label = this.plugin.getName().toLowerCase(Locale.ROOT) + ":schedulingbench";
+        final Command benchmark = server.getCommandMap().getCommand(label);
+        if (benchmark == null) return !Boolean.getBoolean("lattice.schedulingBenchmark");
+        if (!(benchmark instanceof SchedulingBenchmarkCommand)) return false;
+
+        // Read the registered command's status without dispatching another server command.
+        final List<String> replies = new ArrayList<>(1);
+        final CommandSender feedback = server.createCommandSender(message ->
+            replies.add(PlainTextComponentSerializer.plainText().serialize(message)));
+        return benchmark.execute(feedback, label, new String[] {"status"}) && replies.size() == 1
+            && (replies.getFirst().equals("idle") || replies.getFirst().startsWith("complete ticks="));
+    }
+
+    private static long chunkKey(final int chunkX, final int chunkZ) {
+        return (((long) chunkX) << 32) ^ (chunkZ & 0xffffffffL);
+    }
 
     private String describe() {
         final String phaseName = this.prepareTask != null
