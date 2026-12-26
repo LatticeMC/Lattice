@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <mutex>
@@ -1240,6 +1241,52 @@ Java_com_latticemc_lattice_nativelib_NativeDensityFunction_nativeAddBlendDensity
     return push_node(a, n);
 }
 
+// Zero roots selects the arena root. Batch roots are validated at compilation
+// and copied into the worker's cache; no per-call root marshalling is needed.
+JNIEXPORT std::int32_t lattice_density_grid_v1(
+        std::int64_t handle, std::int64_t cache_handle, std::int32_t roots,
+        double x, double y, double z, double dx, double dy, double dz,
+        std::int32_t cell_x, std::int32_t cell_z,
+        std::int32_t nx, std::int32_t ny, std::int32_t nz,
+        double* out, std::int32_t capacity) noexcept {
+    auto* arena = arena_from(handle);
+    auto* cache = reinterpret_cast<df::CacheState*>(cache_handle);
+    if (!arena || !cache || !out || roots < 0 || nx <= 0 || ny <= 0 || nz <= 0
+            || capacity / nx / ny / nz < (roots == 0 ? 1 : roots)
+            || cell_x > INT32_MAX - (nx - 1) || cell_z > INT32_MAX - (nz - 1)
+            || cache->batch_roots.size() < static_cast<std::size_t>(roots)) return 1;
+    cache->clear();
+    if (roots == 0) {
+        df::evaluate_grid(*arena, arena->root, x, y, z, dx, dy, dz,
+                          cell_x, cell_z, nx, ny, nz, cache, out);
+    } else {
+        df::evaluate_grid_roots(*arena, cache->batch_roots.data(), roots, x, y, z, dx, dy, dz,
+                                cell_x, cell_z, nx, ny, nz, cache, out);
+    }
+    return 0;
+}
+
+JNIEXPORT std::int32_t lattice_density_slice_v1(
+        std::int64_t handle, std::int64_t cache_handle, std::int32_t roots,
+        double x, double y, double z, double dy,
+        std::int32_t cell_x, std::int32_t first_z, std::int32_t width,
+        std::int32_t rows_y, std::int32_t rows_z, double* out, std::int32_t capacity) noexcept {
+    auto* arena = arena_from(handle);
+    auto* cache = reinterpret_cast<df::CacheState*>(cache_handle);
+    if (!arena || !cache || !out || roots <= 0 || width <= 0 || rows_y <= 0 || rows_z <= 0
+            || capacity / rows_y / rows_z < roots || first_z > INT32_MAX - (rows_z - 1)
+            || cache->batch_roots.size() < static_cast<std::size_t>(roots)) return 1;
+    for (int row = 0; row < rows_z; ++row) {
+        cache->clear_bound_slice_row();
+        for (int i = 0; i < roots; ++i) {
+            df::evaluate_y_column(*arena, cache->batch_roots[i], x, y, z + double(row) * width,
+                                  dy, cell_x, first_z + row, rows_y, cache,
+                                  out + (i * rows_z + row) * rows_y);
+        }
+    }
+    return 0;
+}
+
 // ---- Worldgen-9: batched cell-grid evaluation ------------------------------
 
 JNIEXPORT void JNICALL
@@ -1539,7 +1586,7 @@ Java_com_latticemc_lattice_nativelib_NativeDensityFunction_nativeEvaluateYColumn
                     df::evaluate_y_column(*a, a->root,
                                           static_cast<double>(x),
                                           static_cast<double>(y0),
-                                          static_cast<double>(z0) + static_cast<double>(z_row * cellWidth),
+                                          static_cast<double>(z0) + static_cast<double>(z_row) * cellWidth,
                                           static_cast<double>(dy),
                                           static_cast<int>(cellX),
                                           static_cast<int>(firstCellZ + z_row),
@@ -1625,7 +1672,7 @@ Java_com_latticemc_lattice_nativelib_NativeDensityFunction_nativeEvaluateYColumn
 
     for (jint z_row = 0; z_row < zRows; ++z_row) {
         cache->clear();
-        const double z = static_cast<double>(z0) + static_cast<double>(z_row * cellWidth);
+        const double z = static_cast<double>(z0) + static_cast<double>(z_row) * cellWidth;
         const int cell_z = static_cast<int>(firstCellZ + z_row);
         const std::size_t offset = static_cast<std::size_t>(z_row) * static_cast<std::size_t>(yRows);
         for (jint i = 0; i < count; ++i) {
@@ -1704,7 +1751,7 @@ Java_com_latticemc_lattice_nativelib_NativeDensityFunction_nativeEvaluateYColumn
 
     for (jint z_row = 0; z_row < zRows; ++z_row) {
         cache->clear();
-        const double z = static_cast<double>(z0) + static_cast<double>(z_row * cellWidth);
+        const double z = static_cast<double>(z0) + static_cast<double>(z_row) * cellWidth;
         const int cell_z = static_cast<int>(firstCellZ + z_row);
         const std::size_t offset = static_cast<std::size_t>(z_row) * static_cast<std::size_t>(yRows);
         for (jint i = 0; i < count; ++i) {
@@ -1787,7 +1834,7 @@ Java_com_latticemc_lattice_nativelib_NativeDensityFunction_nativeEvaluateYColumn
         // never has CacheAllInCell Java arrays bound, while the column
         // evaluators overwrite every retained scratch element before use.
         cache->clear_bound_slice_row();
-        const double z = static_cast<double>(z0) + static_cast<double>(z_row * cellWidth);
+        const double z = static_cast<double>(z0) + static_cast<double>(z_row) * cellWidth;
         const int cell_z = static_cast<int>(firstCellZ + z_row);
         const std::size_t offset = static_cast<std::size_t>(z_row) * static_cast<std::size_t>(yRows);
         for (jint i = 0; i < count; ++i) {

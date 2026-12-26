@@ -1,6 +1,7 @@
 package net.minecraft.world.level.levelgen;
 
 import com.latticemc.lattice.nativelib.LatticeNative;
+import com.latticemc.lattice.nativelib.NativeClimateGrid;
 import com.latticemc.lattice.nativelib.NativeDensityFunction;
 import com.latticemc.lattice.nativelib.WorldgenProfiler;
 import java.lang.reflect.Field;
@@ -54,7 +55,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         System.out.println("lifecycle cold=fresh worker+RandomState per sample; hot=reused worker+RandomState per mode.");
         System.out.println("Each work item owns its NoiseChunk and outputs; eligible grid programs/cache are reused sequentially within one worker and cleared per call; workers never share mutable native cache state.");
         System.out.println("path=grid uses preliminary surface grid; slice initializes one complete Overworld slice; column walks one X column of CacheAllInCell state.");
-        System.out.println("executionStats: full wrapper coverage means the JNI batch completed; it does not imply every tree node used AVX2.");
+        System.out.println("executionStats: full wrapper coverage means the native batch completed; it does not imply every tree node used AVX2.");
         System.out.printf("%-6s %-6s %-4s %-4s %-5s %-6s %-8s %-8s %-12s %-12s %-12s %-12s %-10s %-10s %-10s %-9s%n",
             "phase", "path", "N", "P", "roots", "mode", "p50-ns", "p95-ns", "wall-ns/work", "worker-ns/work",
             "points/work", "throughput/s", "speed-p50", "speed-p95", "coverage", "parity");
@@ -65,9 +66,10 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             shape.cellWidth, shape.cellHeight, shape.cellCountXZ, shape.cellCountY, shape.yRows, shape.zRows,
             shape.interpolatorRoots, shape.cacheRoots);
         verifyParity(config, shape);
+        verifyClimate(config.seed, shape);
         verifyConstructionReuse(config.seed, shape);
         if (config.verifyOnly) {
-            System.out.println("PARITY_RESULT modes=eager,lazy status=passed scope=observed-native-calls; see per-path coverage");
+            System.out.println("PARITY_RESULT modes=eager,lazy,segmented status=passed scope=observed-native-calls; see per-path coverage");
             return;
         }
 
@@ -135,8 +137,9 @@ public final class NativeDensityFunctionWorldgenBenchmark {
     }
 
     private static void verifyParity(final Config config, final Shape shape) throws Exception {
-        for (final boolean lazyMixedRange : new boolean[] {false, true}) {
-            configureNative(true, true, lazyMixedRange, false, true);
+        for (final Mode mode : Mode.values()) {
+            if (!mode.nativeEnabled) continue;
+            configureNative(true, true, mode.lazyMixedRange, mode.segmentedMixedRange, true);
             NativeDensityFunction.setIntOption("parityInterval", 1);
             for (final Path path : Path.values()) {
                 NativeDensityFunction.resetStats();
@@ -148,13 +151,17 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                     execution = NativeDensityFunction.finishExecutionStatsSample();
                 }
                 final String status = NativeDensityFunction.status();
+                if (path == Path.SLICE) verifyBackend("SLICE", 1);
+                if (mode.segmentedMixedRange && !status.contains("segmentedMixedRangeNative=true")) {
+                    throw new IllegalStateException("Segmented mixed-range native symbol is unavailable: " + status);
+                }
                 if (!status.contains("parity={checks=") || status.contains("parity={checks=0,") || !status.contains("failures=0")) {
                     throw new IllegalStateException("Native worldgen parity failed or was unavailable for " + path + ": " + status);
                 }
                 System.out.printf("PARITY mode=%s path=%s coverage=%s status=%s%n",
-                    lazyMixedRange ? "lazy" : "eager", path, coverage(path, status), status);
+                    mode.label, path, coverage(path, status), status);
                 System.out.printf("PROGRAM mode=%s path=%s %s%n",
-                    lazyMixedRange ? "lazy" : "eager", path, execution.benchmarkFields());
+                    mode.label, path, execution.benchmarkFields());
                 if (execution.compiledPoints() <= 0
                         || execution.compiledNoiseBatches() <= 0 || execution.compiledNoisePoints() <= 0
                         || (path == Path.GRID && execution.compiledGridCalls() <= 0)
@@ -169,6 +176,87 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         configureNative(false, false, false, false, false);
     }
 
+    private static void verifyBackend(String name, long batches) throws ReflectiveOperationException {
+        String backend = requireBackend(name, batches);
+        System.out.printf("BACKEND path=%s backend=%s batches=%d%n", name, backend, batches);
+    }
+
+    private static String requireBackend(String name, long batches) throws ReflectiveOperationException {
+        boolean ffm = Runtime.version().feature() >= 25 && Boolean.getBoolean("lattice.enableDensityFfm")
+                && !Boolean.getBoolean("lattice.disableDensityFfm");
+        long calls = nativeCounter("FFM_" + name);
+        long total = switch (name) {
+            case "SLICE" -> calls + nativeCounter("JNI_SLICE");
+            case "GRID" -> nativeCounter("GRID_SUCCESS");
+            case "CLIMATE" -> nativeCounter("CLIMATE_BATCH_SUCCESS");
+            default -> throw new IllegalArgumentException(name);
+        };
+        if (total != batches || calls != (ffm ? batches : 0)) {
+            throw new IllegalStateException(name + " expected FFM=" + ffm + " batches=" + batches + " ffm=" + calls + " total=" + total);
+        }
+        return ffm ? "ffm" : "jni";
+    }
+
+    private static void verifyClimate(long seed, Shape shape) throws Exception {
+        configureNative(true, false, false, false, false);
+        RandomState random = RandomState.create(registries, NoiseGeneratorSettings.OVERWORLD, seed);
+        NoiseChunk chunk = newChunk(random, 0, shape);
+        NoiseRouter router = random.router();
+        @SuppressWarnings("unchecked")
+        var interpolators = (List<NoiseChunk.NoiseInterpolator>) field("interpolators").get(chunk);
+        if (NativeDensityFunction.tryFillSliceRows(interpolators, router, true, 0, -64, 0,
+                shape.cellHeight, 0, Integer.MAX_VALUE, 4, shape.yRows, 2) != NativeDensityFunction.SliceResult.FAILED) {
+            throw new IllegalStateException("Overflowing slice coordinates accepted");
+        }
+        for (int width : new int[] {0, -1}) {
+            if (NativeDensityFunction.tryFillSliceRows(interpolators, router, true, 0, -64, 0,
+                    shape.cellHeight, 0, 0, width, shape.yRows, shape.zRows) != NativeDensityFunction.SliceResult.FAILED) {
+                throw new IllegalStateException("Invalid slice width accepted: " + width);
+            }
+        }
+        DensityFunction[] roots = {router.temperature(), router.vegetation(), router.continents(),
+                router.erosion(), router.depth(), router.ridges()};
+        Arrays.setAll(roots, i -> roots[i].mapAll(chunk::wrap));
+        NativeDensityFunction.resetStats();
+        for (int ny : new int[] {5, 96, 5}) {
+            int count = roots.length * 4 * ny * 4;
+            double[] out = new double[count + 1];
+            Arrays.fill(out, Double.NaN);
+            if (NativeDensityFunction.tryFillGridRoots(new double[count - 1], roots, router,
+                    -12, -64, 20, 4, 4, 4, -3, 5, 4, ny, 4)
+                    || NativeDensityFunction.tryFillGridRoots(out, roots, router,
+                    -12, -64, 20, 4, 4, 4, -3, 5, 1 << 30, 1 << 30, 16)
+                    || !NativeDensityFunction.tryFillGridRoots(out, roots, router,
+                    -12, -64, 20, 4, 4, 4, -3, 5, 4, ny, 4) || !Double.isNaN(out[count])) {
+                throw new IllegalStateException("Climate grid bounds or dispatch failed: " + NativeDensityFunction.status());
+            }
+            int index = 0;
+            for (DensityFunction root : roots) {
+                for (int x = 0; x < 4; x++) for (int z = 0; z < 4; z++) for (int y = 0; y < ny; y++) {
+                    double expected = root.compute(new DensityFunction.SinglePointContext(-12 + 4*x, -64 + 4*y, 20 + 4*z));
+                    if (!(Math.abs(out[index] - expected) <= 1.0e-9)) {
+                        throw new IllegalStateException("Climate index=" + index + " java=" + expected + " native=" + out[index]);
+                    }
+                    index++;
+                }
+            }
+        }
+        DensityFunction[] grid = NativeClimateGrid.tryCreate(roots, router, -3, -16, 5, 4, 5, 4);
+        if (grid == null) throw new IllegalStateException("Missing climate grid");
+        Field bufferField = NativeClimateGrid.class.getDeclaredField("buffer");
+        bufferField.setAccessible(true);
+        Object buffer = bufferField.get(grid[0]);
+        Field generation = buffer.getClass().getDeclaredField("generation");
+        generation.setAccessible(true);
+        int before = generation.getInt(buffer);
+        if (NativeClimateGrid.tryCreate(roots, router, -3, -16, 5, 1 << 30, 1 << 30, 16) != null
+                || NativeClimateGrid.tryCreate(roots, router, -3, -16, 5, 1 << 29, 1, 1) != null
+                || generation.getInt(buffer) != before) {
+            throw new IllegalStateException("Oversized climate request corrupted the previous generation");
+        }
+        verifyBackend("CLIMATE", 4);
+    }
+
     // 使用真实 Overworld 构造路径；resetStats 不改变配置 epoch，不把冷编译误算成稳态。
     private static void verifyConstructionReuse(long seed, Shape shape) throws Exception {
         boolean cacheEnabled = Boolean.parseBoolean(System.getProperty("lattice.nativeDensityFunctionGridCompileCache", "true"));
@@ -181,6 +269,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             for (int i = 1; i <= 16; i++) newChunk(random, i, shape);
             long attempts = nativeCounter("COMPILE_ATTEMPTS");
             long grids = nativeCounter("GRID_SUCCESS");
+            verifyBackend("GRID", 144);
             String status = NativeDensityFunction.status();
             if (grids != 144 || (cacheEnabled && attempts != 0) || !status.contains("failures=0")) {
                 throw new IllegalStateException("Construction reuse regression: " + status);
@@ -213,7 +302,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             final double p50Speedup = mode.nativeEnabled ? (double)javaStats.p50Wall / stats.p50Wall : 1.0D;
             final double p95Speedup = mode.nativeEnabled ? (double)javaStats.p95Wall / stats.p95Wall : 1.0D;
             print(phase, path, workItems, workers, shape.roots(path), mode.label, stats, p50Speedup, p95Speedup,
-                stats.coverage, mode.nativeEnabled ? "pass" : "n/a");
+                stats.coverage, mode.nativeEnabled && path != Path.COLUMN ? "pass" : "n/a");
             if (mode.nativeEnabled) {
                 System.out.printf(Locale.ROOT,
                     "EXECUTION phase=%s path=%s N=%d P=%d mode=%s samples=1 timed-samples=%d warmup=%d pass=untimed-diagnostics %s%n",
@@ -323,8 +412,17 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                                            final int workItems, final Shape shape) throws Exception {
         if (mode.nativeEnabled) NativeDensityFunction.resetStats();
         final ParallelResult result = runParallel(pool, path, workItems, shape);
-        final String coverage = mode.nativeEnabled ? coverage(path, NativeDensityFunction.status()) : "java";
-        return new TimedSample(result, coverage);
+        if (!mode.nativeEnabled) return new TimedSample(result, "java");
+        // Nine constructor grids plus the explicit preliminary surface grid for GRID only.
+        String backend = requireBackend("GRID", (path == Path.GRID ? 10L : 9L) * workItems);
+        if (path != Path.GRID) requireBackend("SLICE", path == Path.COLUMN ? 2L * workItems : workItems);
+        String observed = coverage(path, NativeDensityFunction.status());
+        if (path == Path.COLUMN) {
+            if (nativeCounter("COLUMN_BATCH_CALLS") != 0) throw new IllegalStateException("Requalify column coverage: " + observed);
+            return new TimedSample(result, "slice-only:" + backend);
+        }
+        if (!observed.equals("full")) throw new IllegalStateException("Partial coverage: " + observed);
+        return new TimedSample(result, observed + ":" + backend);
     }
 
     private static NativeDensityFunction.ExecutionStatsSnapshot collectExecutionStats(

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0800
+Subject: [PATCH] Isolate Java slice parity and failed native batches
+
+diff --git a/net/minecraft/world/level/levelgen/NoiseChunk.java b/net/minecraft/world/level/levelgen/NoiseChunk.java
+--- a/net/minecraft/world/level/levelgen/NoiseChunk.java
++++ b/net/minecraft/world/level/levelgen/NoiseChunk.java
+@@ -352,7 +352,7 @@
+         this.inCellX = 0;
+         int yRows = this.cellCountY + 1;
+         int zRows = this.cellCountXZ + 1;
+-        if (NativeDensityFunction.tryFillSliceRows(
++        NativeDensityFunction.SliceResult result = NativeDensityFunction.tryFillSliceRows(
+             this.interpolators,
+             this.sliceArenaKey,
+             isSlice0,
+@@ -365,7 +365,22 @@
+             this.cellWidth,
+             yRows,
+             zRows
+-        )) {
++        );
++        boolean failed = result == NativeDensityFunction.SliceResult.FAILED;
++        DensityFunction.ContextProvider provider = failed || parityCheck ? new DensityFunction.ContextProvider() {
++            @Override
++            public DensityFunction.FunctionContext forIndex(int index) {
++                return NoiseChunk.this.sliceFillingContextProvider.forIndex(index);
++            }
++
++            @Override
++            public void fillAllDirectly(double[] values, DensityFunction function) {
++                for (int i = 0; i < yRows; i++) {
++                    values[i] = function.compute(this.forIndex(i));
++                }
++            }
++        } : this.sliceFillingContextProvider;
++        if (result == NativeDensityFunction.SliceResult.FILLED) {
+             for (int zRow = 0; zRow < zRows; zRow++) {
+                 this.cellStartBlockZ = (this.firstCellZ + zRow) * this.cellWidth;
+                 this.inCellZ = 0;
+@@ -374,7 +389,7 @@
+                     for (NoiseChunk.NoiseInterpolator interpolator : this.interpolators) {
+                         NativeNoiseInterpolatorAccess access = interpolator;
+                         double[] javaValues = access.lattice$sliceRow(isSlice0, zRow);
+-                        interpolator.fillArray(javaValues, this.sliceFillingContextProvider);
++                        interpolator.fillArray(javaValues, provider);
+                         double[] nativeValues = isSlice0 ? access.lattice$flatSlice0() : access.lattice$flatSlice1();
+                         NativeDensityFunction.recordParitySliceRow(
+                             "sliceSharedJava",
+@@ -397,9 +412,9 @@
+             this.cellStartBlockZ = cellZ * this.cellWidth;
+             this.inCellZ = 0;
+             this.arrayInterpolationCounter++;
+-            if (NativeDensityFunction.tryFillSlices(
++            if (!failed && NativeDensityFunction.tryFillSlices(
+                 this.interpolators,
+-                this.sliceFillingContextProvider,
++                provider,
+                 isSlice0,
+                 zRow,
+                 this.cellStartBlockX,
+@@ -416,6 +431,6 @@
+             for (NoiseChunk.NoiseInterpolator noiseInterpolator : this.interpolators) {
+                 NativeNoiseInterpolatorAccess access = noiseInterpolator;
+                 double[] values = access.lattice$sliceRow(isSlice0, zRow);
+-                noiseInterpolator.fillArray(values, this.sliceFillingContextProvider);
++                noiseInterpolator.fillArray(values, provider);
+                 access.lattice$copyFlatRow(isSlice0, zRow, values, yRows, zRows);
+             }

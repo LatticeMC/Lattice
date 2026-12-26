@@ -27,6 +27,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class NativeDensityFunction {
+    interface Foreign {
+        boolean grid(long handle, long cache, int roots, double x, double y, double z, double dx, double dy,
+                     double dz, int cellX, int cellZ, int nx, int ny, int nz, double[] out);
+        boolean slice(long handle, long cache, int roots, double x, double y, double z, double dy,
+                      int cellX, int firstZ, int width, int rowsY, int rowsZ, double[][] out);
+    }
+
+    // Resolve symbols only after the first successful native compilation.
+    private static final class Backend {
+        static final Foreign FFM = !Boolean.getBoolean("lattice.enableDensityFfm")
+                || Boolean.getBoolean("lattice.disableDensityFfm") || Runtime.version().feature() < 25
+                ? null : EntityForeign.loadBinding(Foreign.class, "DensityFfm");
+    }
+
+    private static final LongAdder FFM_GRID = new LongAdder();
+    private static final LongAdder FFM_CLIMATE = new LongAdder();
+    private static final LongAdder FFM_SLICE = new LongAdder();
+    private static final LongAdder JNI_SLICE = new LongAdder();
     public static final int CELL_COLUMNS_UNHANDLED = -1;
     public static final int CELL_COLUMNS_KNOWN_JAVA_ONLY = -2;
     private static final Logger LOGGER = LoggerFactory.getLogger("Lattice");
@@ -217,7 +235,8 @@ public final class NativeDensityFunction {
         if (!FIRST_SLICE_LOGGED.get() && FIRST_SLICE_LOGGED.compareAndSet(false, true)) {
             LOGGER.info("NativeDensityFunction first slice attempt");
         }
-        if (!ENABLED) return false;
+        // A row parity sample may be selected independently of the whole slice.
+        if (!ENABLED || PARITY_ENABLED) return false;
         if (bypassRootNative(function)) return false;
         boolean stats = STATS_ENABLED;
         boolean profiling = PROFILING_ENABLED;
@@ -237,7 +256,9 @@ public final class NativeDensityFunction {
         }
     }
 
-    public static boolean tryFillSliceRows(List<NoiseChunk.NoiseInterpolator> interpolators,
+    public enum SliceResult { FILLED, UNAVAILABLE, FAILED }
+
+    public static SliceResult tryFillSliceRows(List<NoiseChunk.NoiseInterpolator> interpolators,
                                            Object arenaKey,
                                            boolean isSlice0,
                                            double x,
@@ -250,10 +271,12 @@ public final class NativeDensityFunction {
                                            int yRows,
                                            int zRows) {
         logStatusOnce();
-        if (!ENABLED || interpolators == null || interpolators.isEmpty()) return false;
+        if (!ENABLED || interpolators == null || interpolators.isEmpty()) return SliceResult.UNAVAILABLE;
+        if (cellWidth <= 0 || yRows <= 0 || zRows <= 0 || firstCellZ > Integer.MAX_VALUE - (zRows - 1)
+                || (long) yRows * zRows > Integer.MAX_VALUE / interpolators.size()) return SliceResult.FAILED;
         LastSliceRowsReject previousReject = LAST_SLICE_ROWS_REJECT.get();
         if (previousReject != null && previousReject.interpolators() == interpolators
-                && previousReject.epoch() == COMPILE_CACHE_EPOCH) return false;
+                && previousReject.epoch() == COMPILE_CACHE_EPOCH) return SliceResult.UNAVAILABLE;
         boolean stats = STATS_ENABLED;
         boolean profiling = PROFILING_ENABLED;
         SliceBatchBuffers buffers = SLICE_BATCH_BUFFERS.get();
@@ -263,7 +286,7 @@ public final class NativeDensityFunction {
         SliceBatchCompilation batch = buffers.compilation(interpolators, arenaKey);
         if (batch == null) {
             rejectSliceRows(interpolators);
-            return false;
+            return SliceResult.UNAVAILABLE;
         }
         trackExecutionStatsCache(batch.cacheHandle);
         int count = interpolators.size();
@@ -274,7 +297,7 @@ public final class NativeDensityFunction {
             double[] flat = isSlice0 ? access.lattice$flatSlice0() : access.lattice$flatSlice1();
             if (flat.length < required) {
                 rejectSliceRows(interpolators);
-                return false;
+                return SliceResult.FAILED;
             }
             flatOutputs[index] = flat;
             accesses[index] = access;
@@ -289,17 +312,17 @@ public final class NativeDensityFunction {
         long start = profiling ? System.nanoTime() : 0L;
         try {
             if (!evaluateYColumnRootsFlatRows(buffers, batch, count, isSlice0, x, y0, z0, dy, cellX, firstCellZ, cellWidth, yRows, zRows, flatOutputs)) {
-                return false;
+                return SliceResult.UNAVAILABLE;
             }
             for (int i = 0; i < count; i++) {
                 accesses[i].lattice$markFlatSliceReadable();
             }
             if (stats) SLICE_SUCCESS.add((long) count * zRows);
             if (profiling) SLICE_NANOS.add(System.nanoTime() - start);
-            return true;
+            return SliceResult.FILLED;
         } catch (RuntimeException | LinkageError e) {
             LatticeNative.logFallbackOnce("density_function_y_columns_rows", e.getMessage());
-            return false;
+            return SliceResult.FAILED;
         }
     }
 
@@ -320,8 +343,7 @@ public final class NativeDensityFunction {
         logStatusOnce();
         if (!ENABLED || values == null || function == null || nx <= 0 || ny <= 0 || nz <= 0) return false;
         if (bypassRootNative(function)) return false;
-        long required = (long)nx * ny * nz;
-        if (required > values.length) return false;
+        if ((long) nx * ny > values.length / nz) return false;
         boolean stats = STATS_ENABLED;
         boolean profiling = PROFILING_ENABLED;
         if (stats) GRID_ATTEMPTS.increment();
@@ -337,7 +359,12 @@ public final class NativeDensityFunction {
         // Interpolators still require NoiseChunk's live interpolation state.
         if (compiled == null || !compiled.interpolators.isEmpty()) return false;
         try {
-            nativeEvaluateGrid(compiled.handle, compiled.cacheHandle, x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values);
+            if (Backend.FFM != null && Backend.FFM.grid(compiled.handle, compiled.cacheHandle, 0,
+                    x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values)) {
+                if (stats) FFM_GRID.increment();
+            } else {
+                nativeEvaluateGrid(compiled.handle, compiled.cacheHandle, x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values);
+            }
             if (stats) GRID_SUCCESS.increment();
             if (profiling) GRID_NANOS.add(System.nanoTime() - start);
             return true;
@@ -367,8 +394,7 @@ public final class NativeDensityFunction {
         if (!ENABLED || !CLIMATE_BATCH_ENABLED || !GRID_ROOTS_NATIVE_AVAILABLE
                 || values == null || functions == null || functions.length == 0
                 || nx <= 0 || ny <= 0 || nz <= 0) return false;
-        long rootStride = (long) nx * ny * nz;
-        if (rootStride > Integer.MAX_VALUE || rootStride * functions.length > values.length) return false;
+        if ((long) nx * ny > values.length / nz / functions.length) return false;
 
         boolean stats = STATS_ENABLED;
         boolean profiling = PROFILING_ENABLED;
@@ -378,9 +404,13 @@ public final class NativeDensityFunction {
         if (batch == null) return false;
         trackExecutionStatsCache(batch.cacheHandle);
         try {
-            nativeEvaluateGridRoots(
-                    batch.handle, batch.cacheHandle, batch.roots, functions.length,
-                    x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values);
+            if (Backend.FFM != null && Backend.FFM.grid(batch.handle, batch.cacheHandle, functions.length,
+                    x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values)) {
+                if (stats) FFM_CLIMATE.increment();
+            } else {
+                nativeEvaluateGridRoots(batch.handle, batch.cacheHandle, batch.roots, functions.length,
+                        x0, y0, z0, dx, dy, dz, cellX0, cellZ0, nx, ny, nz, values);
+            }
             if (stats) CLIMATE_BATCH_SUCCESS.increment();
             if (profiling) CLIMATE_BATCH_NANOS.add(System.nanoTime() - start);
             return true;
@@ -391,6 +421,8 @@ public final class NativeDensityFunction {
         } catch (RuntimeException | LinkageError e) {
             LatticeNative.logFallbackOnce("density_function_grid_roots", e.getMessage());
             return false;
+        } finally {
+            Reference.reachabilityFence(batch);
         }
     }
 
@@ -619,6 +651,15 @@ public final class NativeDensityFunction {
                                                         int yRows,
                                                         int zRows,
                                                         double[][] out) {
+        try {
+            if (Backend.FFM != null && Backend.FFM.slice(batch.handle, batch.cacheHandle, count,
+                    x, y0, z0, dy, cellX, firstCellZ, cellWidth, yRows, zRows, out)) {
+                if (STATS_ENABLED) FFM_SLICE.increment();
+                return true;
+            }
+        } finally {
+            Reference.reachabilityFence(batch);
+        }
         if (!Y_COLUMN_ROOTS_FLAT_ROWS_NATIVE_AVAILABLE) return false;
         try {
             int boundSlot = buffers.boundSliceOutputSlot(
@@ -628,12 +669,11 @@ public final class NativeDensityFunction {
                     nativeEvaluateYColumnRootsFlatRowsBound(
                             batch.handle, batch.cacheHandle, boundSlot, count,
                             x, y0, z0, dy, cellX, firstCellZ, cellWidth, yRows, zRows);
+                    if (STATS_ENABLED) JNI_SLICE.increment();
                     return true;
                 } catch (UnsatisfiedLinkError | NoSuchMethodError e) {
                     Y_COLUMN_ROOTS_FLAT_ROWS_BOUND_NATIVE_AVAILABLE = false;
                     LatticeNative.logFallbackOnce("density_function_y_column_roots_flat_rows_bound_symbol", e.getMessage());
-                } catch (RuntimeException | LinkageError e) {
-                    LatticeNative.logFallbackOnce("density_function_y_column_roots_flat_rows_bound", e.getMessage());
                 }
             }
             if (Y_COLUMN_ROOTS_FLAT_ROWS_FAST_NATIVE_AVAILABLE) {
@@ -641,6 +681,7 @@ public final class NativeDensityFunction {
                     nativeEvaluateYColumnRootsFlatRowsFast(
                             batch.handle, batch.cacheHandle, count,
                             x, y0, z0, dy, cellX, firstCellZ, cellWidth, yRows, zRows, out);
+                    if (STATS_ENABLED) JNI_SLICE.increment();
                     return true;
                 } catch (UnsatisfiedLinkError | NoSuchMethodError e) {
                     Y_COLUMN_ROOTS_FLAT_ROWS_FAST_NATIVE_AVAILABLE = false;
@@ -650,11 +691,14 @@ public final class NativeDensityFunction {
             nativeEvaluateYColumnRootsFlatRows(
                     batch.handle, batch.cacheHandle, batch.roots, count,
                     x, y0, z0, dy, cellX, firstCellZ, cellWidth, yRows, zRows, out);
+            if (STATS_ENABLED) JNI_SLICE.increment();
             return true;
         } catch (UnsatisfiedLinkError | NoSuchMethodError e) {
             Y_COLUMN_ROOTS_FLAT_ROWS_NATIVE_AVAILABLE = false;
             LatticeNative.logFallbackOnce("density_function_y_column_roots_flat_rows_symbol", e.getMessage());
             return false;
+        } finally {
+            Reference.reachabilityFence(batch);
         }
     }
 
@@ -1857,6 +1901,10 @@ public final class NativeDensityFunction {
     }
 
     public static void resetStats() {
+        FFM_GRID.reset();
+        FFM_CLIMATE.reset();
+        FFM_SLICE.reset();
+        JNI_SLICE.reset();
         GRID_TEMPLATE_HITS.reset();
         GRID_TEMPLATE_MISSES.reset();
         GRID_TEMPLATE_EVICTIONS.reset();
@@ -1937,6 +1985,7 @@ public final class NativeDensityFunction {
         int index = -1;
         for (int i = 0; i < length; i++) {
             double error = Math.abs(nativeValues[nativeOffset + i] - javaValues[i]);
+            if (Double.isNaN(error)) error = Double.POSITIVE_INFINITY;
             if (error > max) {
                 max = error;
                 index = i;
@@ -2153,6 +2202,7 @@ public final class NativeDensityFunction {
         int index = -1;
         for (int i = 0; i < length; i++) {
             double error = Math.abs(nativeValues[nativeOffset + i] - javaValues[i]);
+            if (Double.isNaN(error)) error = Double.POSITIVE_INFINITY;
             if (error > max) {
                 max = error;
                 index = i;

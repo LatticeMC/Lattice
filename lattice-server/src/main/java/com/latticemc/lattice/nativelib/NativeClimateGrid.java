@@ -52,9 +52,11 @@ public final class NativeClimateGrid implements DensityFunction.SimpleFunction {
                                                int sizeY,
                                                int sizeZ) {
         if (functions == null || functions.length == 0 || sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return null;
-        long rootStrideLong = (long) sizeX * sizeY * sizeZ;
+        long rootStrideLong = (long) sizeX * sizeY;
+        if (rootStrideLong > Integer.MAX_VALUE / sizeZ) return null;
+        rootStrideLong *= sizeZ;
+        if (rootStrideLong > Integer.MAX_VALUE / functions.length) return null;
         long requiredLong = rootStrideLong * functions.length;
-        if (rootStrideLong > Integer.MAX_VALUE || requiredLong > Integer.MAX_VALUE) return null;
 
         Buffer buffer = BUFFERS.get();
         int required = (int) requiredLong;
