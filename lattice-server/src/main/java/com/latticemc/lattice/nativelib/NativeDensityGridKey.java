@@ -4,6 +4,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.levelgen.DensityFunction;
@@ -38,16 +39,13 @@ final class NativeDensityGridKey {
     private final int hash;
 
     private NativeDensityGridKey(List<Object> parts) {
-        this.parts = List.copyOf(parts);
+        this.parts = parts;
         this.hash = this.parts.hashCode();
     }
 
     static NativeDensityGridKey create(DensityFunction function) {
-        Builder builder = new Builder();
-        try {
-            return builder.visit(function, 0) ? new NativeDensityGridKey(builder.parts) : null;
-        } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("Cannot inspect native grid key", error);
+        try (Builder probe = new Builder().open(function)) {
+            return probe == null ? null : probe.snapshot();
         }
     }
 
@@ -75,11 +73,48 @@ final class NativeDensityGridKey {
         }
     }
 
-    private static final class Builder {
-        private final List<Object> parts = new ArrayList<>();
+    static final class Builder implements AutoCloseable {
+        private static final Object[] NO_ARGUMENTS = {};
+        private List<Object> parts = new ArrayList<>();
         private String reason = "key-budget-or-cycle";
-        private final IdentityHashMap<DensityFunction, Integer> references = new IdentityHashMap<>();
+        private IdentityHashMap<DensityFunction, Integer> references = new IdentityHashMap<>();
         private final IdentityHashMap<DensityFunction, Boolean> active = new IdentityHashMap<>();
+        private boolean busy;
+
+        Builder open(DensityFunction function) {
+            if (busy) return new Builder().open(function);
+            busy = true;
+            boolean accepted = false;
+            try {
+                accepted = visit(function, 0);
+                return accepted ? this : null;
+            } catch (ReflectiveOperationException error) {
+                throw new IllegalStateException("Cannot inspect native grid key", error);
+            } finally {
+                if (!accepted) close();
+            }
+        }
+
+        // 临时键只传给线程私有映射的 get。只有未命中时才复制并保留快照。
+        NativeDensityFunction lookup(Map<NativeDensityGridKey, NativeDensityFunction> entries) {
+            return entries.get(new NativeDensityGridKey(parts));
+        }
+
+        NativeDensityGridKey snapshot() {
+            return new NativeDensityGridKey(List.copyOf(parts));
+        }
+
+        @Override public void close() {
+            if (parts.size() > 8192) {
+                parts = new ArrayList<>();
+                references = new IdentityHashMap<>();
+            } else {
+                parts.clear();
+                references.clear();
+            }
+            active.clear();
+            busy = false;
+        }
 
         private boolean visit(Object value, int depth) throws ReflectiveOperationException {
             if (value == null || depth > 256 || parts.size() >= 65_536) return false;
@@ -140,7 +175,7 @@ final class NativeDensityGridKey {
         private boolean record(Object value, int depth) throws ReflectiveOperationException {
             parts.add(value.getClass());
             for (Method component : COMPONENTS.get(value.getClass())) {
-                if (!visit(component.invoke(value), depth + 1)) return false;
+                if (!visit(component.invoke(value, NO_ARGUMENTS), depth + 1)) return false;
             }
             return parts.size() <= 65_536;
         }

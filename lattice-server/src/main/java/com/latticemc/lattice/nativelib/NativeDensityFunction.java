@@ -1237,6 +1237,7 @@ public final class NativeDensityFunction {
 
     private static final class GridCompileCache {
         private int epoch = COMPILE_CACHE_EPOCH;
+        private final NativeDensityGridKey.Builder keyBuilder = new NativeDensityGridKey.Builder();
         private final LinkedHashMap<NativeDensityGridKey, NativeDensityFunction> entries = new LinkedHashMap<>(16, 0.75f, true);
         private void synchronizeEpoch() {
             if (epoch != COMPILE_CACHE_EPOCH) {
@@ -1249,23 +1250,27 @@ public final class NativeDensityFunction {
     private static NativeDensityFunction tryCompileGrid(DensityFunction function) {
         if (!GRID_COMPILE_CACHE_ENABLED) return tryCompile(function);
         if (!LatticeNative.isLoaded() || function == null) return null;
-        NativeDensityGridKey key = NativeDensityGridKey.create(function);
-        if (key == null) return tryCompile(function);
         GridCompileCache cache = GRID_COMPILE_CACHE.get();
-        cache.synchronizeEpoch();
-        int epoch = cache.epoch;
-        // 失败仍由原失败映射处理；不把一次失败扩展为结构相等图的永久负缓存。
-        synchronized (CACHE) {
-            if (FAILED_COMPILES.containsKey(function)) {
-                LAST_COMPILE.set(new LastCompile(function, null));
-                putThreadCompileCache(threadCompileCache(), function, FAILED_COMPILE_SENTINEL);
-                return null;
+        final NativeDensityGridKey key;
+        final int epoch;
+        try (var probe = cache.keyBuilder.open(function)) {
+            if (probe == null) return tryCompile(function);
+            cache.synchronizeEpoch();
+            epoch = cache.epoch;
+            // 失败仍由原失败映射处理；不把一次失败扩展为结构相等图的永久负缓存。
+            synchronized (CACHE) {
+                if (FAILED_COMPILES.containsKey(function)) {
+                    LAST_COMPILE.set(new LastCompile(function, null));
+                    putThreadCompileCache(threadCompileCache(), function, FAILED_COMPILE_SENTINEL);
+                    return null;
+                }
             }
-        }
-        NativeDensityFunction existing = cache.entries.get(key);
-        if (existing != null) {
-            if (STATS_ENABLED) GRID_TEMPLATE_HITS.increment();
-            return existing;
+            NativeDensityFunction existing = probe.lookup(cache.entries);
+            if (existing != null) {
+                if (STATS_ENABLED) GRID_TEMPLATE_HITS.increment();
+                return existing;
+            }
+            key = probe.snapshot();
         }
         if (STATS_ENABLED) {
             GRID_TEMPLATE_MISSES.increment();

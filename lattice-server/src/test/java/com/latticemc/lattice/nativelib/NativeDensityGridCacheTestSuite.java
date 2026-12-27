@@ -69,6 +69,33 @@ class NativeDensityGridCacheTestSuite {
 
     private static DensityFunction gradient() { return DensityFunctions.yClampedGradient(-64, 320, -1, 1); }
 
+    @Test void reusableProbeReleasesGraphsAndKeepsPublishedKeysStable() throws Exception {
+        var builder = new NativeDensityGridKey.Builder();
+        var shared = gradient();
+        var graph = DensityFunctions.add(shared, shared);
+        var expected = NativeDensityGridKey.create(graph);
+        NativeDensityGridKey snapshot;
+        try (var outer = builder.open(graph)) {
+            assertSame(builder, outer);
+            snapshot = outer.snapshot();
+            try (var inner = builder.open(DensityFunctions.constant(-0.0))) {
+                assertNotSame(outer, inner);
+                assertNotEquals(snapshot, inner.snapshot());
+            }
+            assertEquals(expected, outer.snapshot());
+        }
+        assertNull(builder.open(DensityFunctions.add(gradient(), DensityFunctions.interpolated(gradient()))));
+        assertTrue(((List<?>) field(builder, "parts")).isEmpty());
+        assertTrue(((Map<?, ?>) field(builder, "references")).isEmpty());
+        assertTrue(((Map<?, ?>) field(builder, "active")).isEmpty());
+        try (var next = builder.open(DensityFunctions.add(gradient(), gradient()))) {
+            assertSame(builder, next);
+            assertNotEquals(snapshot, next.snapshot());
+        }
+        assertEquals(expected, snapshot);
+        assertEquals(expected.hashCode(), snapshot.hashCode());
+    }
+
     private static DensityFunction chunkNode(String name, Object... args) throws Exception {
         var constructor = Class.forName("net.minecraft.world.level.levelgen.NoiseChunk$" + name).getDeclaredConstructors()[0];
         constructor.setAccessible(true);
