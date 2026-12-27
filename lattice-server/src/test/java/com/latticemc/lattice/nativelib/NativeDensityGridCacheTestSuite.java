@@ -22,6 +22,7 @@ import net.minecraft.util.CubicSpline;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.DensityFunctions;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -96,8 +97,9 @@ class NativeDensityGridCacheTestSuite {
     }
 
     @Test void dynamicBlendIsRejectedBeforeMapAllCanHideIt() throws Exception {
+        NoiseChunk owner = mock(NoiseChunk.class);
         for (String name : List.of("BlendAlpha", "BlendOffset")) {
-            DensityFunction dynamic = chunkNode(name, (Object) null);
+            DensityFunction dynamic = chunkNode(name, owner);
             assertNull(NativeDensityGridKey.create(dynamic));
             assertNull(NativeDensityGridKey.create(chunkNode("Cache2D", dynamic)));
             assertNotNull(NativeDensityGridKey.create(dynamic.mapAll(value -> value)));

@@ -32,7 +32,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
     private static final int[] DEFAULT_WORK_ITEMS = {1, 2, 4, 6, 8, 16, 32};
     private static final int[] DEFAULT_WORKERS = {1, 2, 4, 6, 8};
     private static final Field INTERPOLATORS = field("interpolatorArray");
-    private static final Field CELL_CACHES = field("cellCaches");
+    private static volatile double columnChecksum;
 
     private static HolderLookup.Provider registries;
     private static NoiseGeneratorSettings settings;
@@ -46,6 +46,28 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         if (config.profiling) System.setProperty("lattice.worldgenProfilerAvailable", "true");
         bootstrap();
 
+        String columnMode = System.getProperty("lattice.benchmark.columnMode");
+        if (columnMode != null) {
+            Mode mode = switch (columnMode) {
+                case "java" -> Mode.JAVA;
+                case "native" -> Mode.NATIVE_EAGER;
+                default -> throw new IllegalArgumentException(columnMode);
+            };
+            Shape shape = Shape.verify(config.seed);
+            for (int workers : config.workers) {
+                for (int items : config.workItems) {
+                    if (items < workers) continue;
+                    Stats measured = measure(false, Path.COLUMN, mode, items, workers,
+                        config.warmupRounds, config.sampleCount, config.seed, shape);
+                    System.out.printf("COLUMN_COST mode=%s items=%d workers=%d warmup=%d samples=%d p50Ns=%d p95Ns=%d workerNs=%d %s%n",
+                        mode.label, items, workers, config.warmupRounds, config.sampleCount,
+                        measured.p50Wall, measured.p95Wall, measured.p50Worker, measured.coverage);
+                }
+            }
+            measureColumnBody(config, shape, mode);
+            return;
+        }
+
         System.out.printf("Native DensityFunction Overworld wrapper benchmark%n");
         System.out.printf("cpu=%s seed=%d warmup=%d samples=%d workItems=%s workers=%s profiling=%s%n",
             LatticeNative.cpuSummary(), config.seed, config.warmupRounds, config.sampleCount,
@@ -54,7 +76,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         if (config.coverageOnly) return;
         System.out.println("lifecycle cold=fresh worker+RandomState per sample; hot=reused worker+RandomState per mode.");
         System.out.println("Each work item owns its NoiseChunk and outputs; eligible grid programs/cache are reused sequentially within one worker and cleared per call; workers never share mutable native cache state.");
-        System.out.println("path=grid uses preliminary surface grid; slice initializes one complete Overworld slice; column walks one X column of CacheAllInCell state.");
+        System.out.println("path=grid uses preliminary surface grid; slice initializes one complete Overworld slice; column fills and reads every CacheAllInCell value across all X columns.");
         System.out.println("executionStats: full wrapper coverage means the native batch completed; it does not imply every tree node used AVX2.");
         System.out.printf("%-6s %-6s %-4s %-4s %-5s %-6s %-8s %-8s %-12s %-12s %-12s %-12s %-10s %-10s %-10s %-9s%n",
             "phase", "path", "N", "P", "roots", "mode", "p50-ns", "p95-ns", "wall-ns/work", "worker-ns/work",
@@ -66,6 +88,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             shape.cellWidth, shape.cellHeight, shape.cellCountXZ, shape.cellCountY, shape.yRows, shape.zRows,
             shape.interpolatorRoots, shape.cacheRoots);
         verifyParity(config, shape);
+        diagnoseColumnDispatch(config.seed, shape);
         verifyClimate(config.seed, shape);
         verifyConstructionReuse(config.seed, shape);
         if (config.verifyOnly) {
@@ -152,6 +175,12 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                 }
                 final String status = NativeDensityFunction.status();
                 if (path == Path.SLICE) verifyBackend("SLICE", 1);
+                if (path == Path.COLUMN) {
+                    verifyBackend("SLICE", shape.cellCountXZ + 1L);
+                    if (nativeCounter("FFM_COLUMN") != 0 || nativeCounter("COLUMN_BATCH_PARITY_BYPASSES") == 0) {
+                        throw new IllegalStateException("Parity did not bypass column batches");
+                    }
+                }
                 if (mode.segmentedMixedRange && !status.contains("segmentedMixedRangeNative=true")) {
                     throw new IllegalStateException("Segmented mixed-range native symbol is unavailable: " + status);
                 }
@@ -165,15 +194,125 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                 if (execution.compiledPoints() <= 0
                         || execution.compiledNoiseBatches() <= 0 || execution.compiledNoisePoints() <= 0
                         || (path == Path.GRID && execution.compiledGridCalls() <= 0)
-                        || (path == Path.SLICE && (execution.compiledColumnCalls() <= 0
-                            || execution.compiledColumnCalls() != execution.columnCalls()))
-                        || (path == Path.COLUMN && (execution.compiledColumnCalls() <= 0
+                        || (path != Path.GRID && (execution.compiledColumnCalls() <= 0
                             || execution.compiledColumnCalls() != execution.columnCalls()))) {
                     throw new IllegalStateException("Compiled batch path did not cover " + path + ": " + execution.benchmarkFields());
                 }
             }
         }
         configureNative(false, false, false, false, false);
+    }
+
+    private static void measureColumnBody(Config config, Shape shape, Mode mode) throws Exception {
+        configureNative(mode.nativeEnabled, false, false, false, false);
+        RandomState random = RandomState.create(registries, NoiseGeneratorSettings.OVERWORLD, config.seed);
+        int items = config.workItems[0];
+        long[] times = new long[config.sampleCount];
+        long[] elapsed = new long[1];
+        double checksum = 0;
+        for (int i = -config.warmupRounds; i < times.length; i++) {
+            elapsed[0] = 0;
+            checksum = 0;
+            NativeDensityFunction.resetStats();
+            for (int j = 0; j < items; j++) {
+                checksum += readColumns(newChunk(random, j, shape), shape, null, elapsed);
+            }
+            if (i >= 0) times[i] = elapsed[0] / items;
+            long expected = mode.nativeEnabled && expectColumnFfm() ? (long) items * shape.cellCountXZ * shape.cacheRoots : 0;
+            if (nativeCounter("FFM_COLUMN") != expected || nativeCounter("FFM_COLUMN_FAILURES") != 0) {
+                throw new IllegalStateException("Column body dispatch " + NativeDensityFunction.columnDispatchStats());
+            }
+        }
+        System.out.printf("COLUMN_BODY mode=%s items=%d workers=1 p50Ns=%d p95Ns=%d checksum=%a %s%n", mode.label,
+            items, percentile(times, 0.50), percentile(times, 0.95), checksum, NativeDensityFunction.columnDispatchStats());
+    }
+
+    private static void diagnoseColumnDispatch(long seed, Shape shape) throws Exception {
+        int workIndex = -1000; // Both horizontal coordinates are negative.
+        if (shape.cacheRoots != 1) throw new IllegalStateException("Missing or changed Overworld final-density root");
+        double[] expected = new double[Path.COLUMN.points(shape.cacheRoots)];
+        double[] actual = new double[expected.length];
+        try {
+            configureNative(false, false, false, false, false);
+            readColumns(newChunk(seed, workIndex, shape), shape, expected);
+            configureNative(true, false, false, false, false);
+            NoiseChunk chunk = newChunk(seed, workIndex, shape);
+            NativeDensityFunction.resetStats();
+            readColumns(chunk, shape, actual);
+            long ffmRoots = nativeCounter("FFM_COLUMN");
+            long expectedRoots = expectColumnFfm() ? (long) shape.cellCountXZ * shape.cacheRoots : 0L;
+            String dispatch = NativeDensityFunction.columnDispatchStats();
+            System.out.println("COLUMN_DISPATCH parity=false " + dispatch);
+            if (ffmRoots != expectedRoots || nativeCounter("FFM_COLUMN_FAILURES") != 0) {
+                throw new IllegalStateException("Unexpected column FFM dispatch: expected=" + expectedRoots + " " + dispatch);
+            }
+            for (int index = 0; index < expected.length; index++) {
+                if (Double.doubleToRawLongBits(expected[index]) != Double.doubleToRawLongBits(actual[index])) {
+                    throw new IllegalStateException("Overworld column mismatch: index=" + index + " expected="
+                        + Double.toHexString(expected[index]) + " actual=" + Double.toHexString(actual[index]));
+                }
+            }
+            System.out.printf("COLUMN_PARITY chunkMinX=%d chunkMinZ=%d columns=%d roots=%d values=%d rawBits=equal%n",
+                chunkMinX(workIndex), chunkMinZ(workIndex), shape.cellCountXZ, shape.cacheRoots, expected.length);
+            if (expectColumnFfm()) verifyColumnBoundaries(seed, shape);
+        } finally {
+            configureNative(false, false, false, false, false);
+        }
+    }
+
+    private static boolean expectColumnFfm() {
+        return Runtime.version().feature() >= 25 && Boolean.getBoolean("lattice.enableDensityFfm")
+            && !Boolean.getBoolean("lattice.disableDensityFfm") && Boolean.getBoolean("lattice.enableDensityColumnFfm");
+    }
+
+    private static void verifyColumnBoundaries(long seed, Shape shape) throws Exception {
+        for (double corner : new double[] {-0.0, -1_000_000.0, Math.nextDown(0.0), 0.0, Double.NaN,
+                Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.MAX_VALUE}) {
+            boolean rejected = !Double.isFinite(corner) || corner == Double.MAX_VALUE;
+            double[][] snapshots = new double[2][shape.cellWidth * shape.cellWidth * shape.cellHeight * 2];
+            for (int run = 0; run < 2; run++) {
+                configureNative(run == 1, false, false, false, false);
+                NoiseChunk chunk = newChunk(seed, 0, shape);
+                chunk.initializeForFirstCellX();
+                try {
+                    chunk.advanceCellX(0);
+                    var cache = chunk.cellCaches.getFirst();
+                    var min = (DensityFunctions.Ap2) cache.lattice$noiseFiller();
+                    var noodle = (DensityFunctions.RangeChoice) min.argument2();
+                    var toggle = (NoiseChunk.NoiseInterpolator) noodle.input();
+                    Arrays.fill(toggle.lattice$flatSlice0(), corner);
+                    Arrays.fill(toggle.lattice$flatSlice1(), corner);
+                    toggle.lattice$markFlatSliceReadable();
+                    double[] large = new double[24_577];
+                    Arrays.fill(large, 12345.0);
+                    cache.lattice$setColumnValues(large);
+                    NativeDensityFunction.resetStats();
+                    for (int i = 0; i < 2; i++) {
+                        chunk.selectCellYZ(shape.cellCountY - 1 - i, 0);
+                        double[] values = cache.lattice$values();
+                        System.arraycopy(values, 0, snapshots[run], i * values.length, values.length);
+                    }
+                    if (run == 1) {
+                        if (nativeCounter("FFM_COLUMN") != (rejected ? 0 : 1)
+                                || nativeCounter("FFM_COLUMN_FAILURES") != (rejected ? 1 : 0)
+                                || nativeCounter("FFM_COLUMN_FALLBACKS") != (rejected ? 1 : 0)
+                                || large[24_576] != 12345.0 || (rejected && Arrays.stream(large).anyMatch(v -> v != 12345.0))) {
+                            throw new IllegalStateException("Column boundary failure for " + corner + NativeDensityFunction.columnDispatchStats());
+                        }
+                        // Replace injected corners before the left and right planes swap roles.
+                        Arrays.fill(toggle.lattice$flatSlice1(), 0.0);
+                        chunk.swapSlices();
+                        chunk.advanceCellX(1);
+                        chunk.selectCellYZ(0, 0);
+                        if (nativeCounter("FFM_COLUMN") != (rejected ? 1 : 2)) throw new IllegalStateException("No retry");
+                    }
+                } finally {
+                    chunk.stopInterpolation();
+                }
+            }
+            if (!Arrays.equals(snapshots[0], snapshots[1])) throw new IllegalStateException("Boundary mismatch: " + corner);
+        }
+        System.out.println("COLUMN_BOUNDARIES finite=4 rejected=4 retry=passed tail=unchanged");
     }
 
     private static void verifyBackend(String name, long batches) throws ReflectiveOperationException {
@@ -415,11 +554,19 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         if (!mode.nativeEnabled) return new TimedSample(result, "java");
         // Nine constructor grids plus the explicit preliminary surface grid for GRID only.
         String backend = requireBackend("GRID", (path == Path.GRID ? 10L : 9L) * workItems);
-        if (path != Path.GRID) requireBackend("SLICE", path == Path.COLUMN ? 2L * workItems : workItems);
+        if (path != Path.GRID) requireBackend("SLICE", path == Path.COLUMN ? (shape.cellCountXZ + 1L) * workItems : workItems);
         String observed = coverage(path, NativeDensityFunction.status());
         if (path == Path.COLUMN) {
-            if (nativeCounter("COLUMN_BATCH_CALLS") != 0) throw new IllegalStateException("Requalify column coverage: " + observed);
-            return new TimedSample(result, "slice-only:" + backend);
+            long batches = nativeCounter("COLUMN_BATCH_CALLS");
+            long functions = nativeCounter("COLUMN_BATCH_FUNCTIONS");
+            long ffmRoots = nativeCounter("FFM_COLUMN");
+            long expected = (long) workItems * shape.cellCountXZ * shape.cacheRoots;
+            if (ffmRoots != (expectColumnFfm() ? expected : 0) || nativeCounter("FFM_COLUMN_FAILURES") != 0
+                    || (expectColumnFfm() && (functions != expected || batches != (long) workItems * shape.cellCountXZ))) {
+                throw new IllegalStateException("Unexpected timed dispatch " + NativeDensityFunction.columnDispatchStats());
+            }
+            return new TimedSample(result, "grid-slice-backend:" + backend + ";columnBatch=" + batches
+                + "/" + functions + ";ffmRoots=" + ffmRoots);
         }
         if (!observed.equals("full")) throw new IllegalStateException("Partial coverage: " + observed);
         return new TimedSample(result, observed + ":" + backend);
@@ -496,15 +643,44 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                 chunk.initializeForFirstCellX();
                 chunk.stopInterpolation();
             }
-            case COLUMN -> {
-                chunk.initializeForFirstCellX();
-                chunk.advanceCellX(0);
-                for (int z = 0; z < shape.cellCountXZ; z++) {
-                    for (int y = 0; y < shape.cellCountY; y++) chunk.selectCellYZ(y, z);
-                }
-                chunk.stopInterpolation();
-            }
+            case COLUMN -> columnChecksum = readColumns(chunk, shape, null);
         }
+    }
+
+    private static double readColumns(NoiseChunk chunk, Shape shape, double[] snapshot) {
+        return readColumns(chunk, shape, snapshot, null);
+    }
+
+    private static double readColumns(NoiseChunk chunk, Shape shape, double[] snapshot, long[] elapsed) {
+        int offset = 0;
+        double checksum = 0.0;
+        chunk.initializeForFirstCellX();
+        try {
+            for (int x = 0; x < shape.cellCountXZ; x++) {
+                chunk.advanceCellX(x);
+                long start = elapsed == null ? 0 : System.nanoTime();
+                for (int z = 0; z < shape.cellCountXZ; z++) {
+                    for (int y = shape.cellCountY - 1; y >= 0; y--) {
+                        chunk.selectCellYZ(y, z);
+                        for (NoiseChunk.CacheAllInCell cache : chunk.cellCaches) {
+                            double[] values = cache.lattice$values();
+                            if (snapshot == null) {
+                                for (double value : values) checksum += value;
+                            } else {
+                                System.arraycopy(values, 0, snapshot, offset, values.length);
+                                offset += values.length;
+                            }
+                        }
+                    }
+                }
+                if (elapsed != null) elapsed[0] += System.nanoTime() - start;
+                chunk.swapSlices();
+            }
+        } finally {
+            chunk.stopInterpolation();
+        }
+        if (snapshot != null && offset != snapshot.length) throw new IllegalStateException("Unexpected column shape");
+        return checksum;
     }
 
     private static NoiseChunk newChunk(final long seed, final int workIndex, final Shape shape) {
@@ -678,7 +854,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             @Override int points(final int roots) { return roots * 245; }
         },
         COLUMN {
-            @Override int points(final int roots) { return roots * 24_576; }
+            @Override int points(final int roots) { return roots * 98_304; }
         };
 
         abstract int points(int roots);
@@ -698,7 +874,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
             final NoiseChunk chunk = newChunk(seed, 0, new Shape(cellWidth, cellHeight, cellCountXZ, cellCountY,
                 cellCountY + 1, cellCountXZ + 1, 0, 0));
             final int interpolatorRoots = ((Object[])INTERPOLATORS.get(chunk)).length;
-            final int cacheRoots = ((List<?>)CELL_CACHES.get(chunk)).size();
+            final int cacheRoots = chunk.cellCaches.size();
             return new Shape(cellWidth, cellHeight, cellCountXZ, cellCountY, cellCountY + 1, cellCountXZ + 1,
                 interpolatorRoots, cacheRoots);
         }
