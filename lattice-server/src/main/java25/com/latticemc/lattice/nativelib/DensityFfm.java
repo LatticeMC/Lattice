@@ -4,6 +4,8 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandle;
+import net.minecraft.world.level.levelgen.DensityFunction;
+import net.minecraft.world.level.levelgen.OverworldDensityColumn;
 import static java.lang.foreign.ValueLayout.*;
 
 final class DensityFfm implements NativeDensityFunction.Foreign {
@@ -15,6 +17,37 @@ final class DensityFfm implements NativeDensityFunction.Foreign {
             FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT,
                     JAVA_DOUBLE, JAVA_DOUBLE, JAVA_DOUBLE, JAVA_DOUBLE,
                     JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT));
+
+    private static final MethodHandle COLUMN = EntityDowncalls.find("lattice_density_overworld_column_v1",
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT));
+    private static final int COLUMN_VALUES = 4 * 48 * 128;
+    private static final int INPUT_BYTES = OverworldDensityColumn.INPUT_VALUES * Double.BYTES;
+    // One fixed-size staging area per participating worker. No graph or chunk is retained.
+    private static final ThreadLocal<MemorySegment> COLUMN_SCRATCH = ThreadLocal.withInitial(
+            () -> Arena.ofAuto().allocate(INPUT_BYTES + COLUMN_VALUES * Double.BYTES, Double.BYTES));
+
+    @Override
+    public boolean column(DensityFunction root, NativeCacheAllInCellAccess cache) {
+        if (COLUMN == null) return false;
+        MemorySegment buffer = COLUMN_SCRATCH.get();
+        MemorySegment input = buffer.asSlice(0, INPUT_BYTES);
+        if (!OverworldDensityColumn.pack(root, input)) return false;
+        MemorySegment output = buffer.asSlice(INPUT_BYTES);
+        try {
+            check((int) COLUMN.invokeExact(input, OverworldDensityColumn.INPUT_VALUES, output, COLUMN_VALUES));
+        } catch (Throwable error) {
+            throw failure(error);
+        }
+        double[] column = cache.lattice$columnValues();
+        if (column == null || column.length < COLUMN_VALUES) {
+            double[] replacement = NativeDensityFunction.acquireDirectCellColumnBuffer(COLUMN_VALUES);
+            cache.lattice$setColumnValues(replacement);
+            NativeDensityFunction.releaseDirectCellColumnBuffer(column);
+            column = replacement;
+        }
+        MemorySegment.copy(output, JAVA_DOUBLE, 0, column, 0, COLUMN_VALUES);
+        return true;
+    }
 
     private static final long RETAINED_BYTES = 64 * 1024;
     private static final ThreadLocal<MemorySegment> SCRATCH = ThreadLocal.withInitial(

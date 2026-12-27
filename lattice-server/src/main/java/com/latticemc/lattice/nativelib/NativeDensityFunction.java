@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 
 public final class NativeDensityFunction {
     interface Foreign {
+        boolean column(DensityFunction root, NativeCacheAllInCellAccess cache);
         boolean grid(long handle, long cache, int roots, double x, double y, double z, double dx, double dy,
                      double dz, int cellX, int cellZ, int nx, int ny, int nz, double[] out);
         boolean slice(long handle, long cache, int roots, double x, double y, double z, double dy,
@@ -40,6 +41,11 @@ public final class NativeDensityFunction {
                 || Boolean.getBoolean("lattice.disableDensityFfm") || Runtime.version().feature() < 25
                 ? null : EntityForeign.loadBinding(Foreign.class, "DensityFfm");
     }
+
+    private static final boolean COLUMN_FFM_ENABLED = Boolean.getBoolean("lattice.enableDensityColumnFfm");
+    private static final LongAdder FFM_COLUMN = new LongAdder();
+    private static final LongAdder FFM_COLUMN_FAILURES = new LongAdder();
+    private static final LongAdder FFM_COLUMN_FALLBACKS = new LongAdder();
 
     private static final LongAdder FFM_GRID = new LongAdder();
     private static final LongAdder FFM_CLIMATE = new LongAdder();
@@ -151,6 +157,16 @@ public final class NativeDensityFunction {
     private static final LongAdder COLUMN_COUNT = new LongAdder();
     private static final LongAdder COLUMN_BATCH_CALLS = new LongAdder();
     private static final LongAdder COLUMN_BATCH_FUNCTIONS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_ENTRIES = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_INACTIVE = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_PARITY_BYPASSES = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_POLICY_ROOTS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_NO_PROGRAM_ROOTS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_PER_CELL_CACHE_ROOTS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_EVALUATIONS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_EVALUATED_ROOTS = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_EVALUATION_FAILURES = new LongAdder();
+    private static final LongAdder COLUMN_BATCH_EXCEPTIONS = new LongAdder();
     private static final LongAdder COLUMN_JAVA_ONLY_BATCHES = new LongAdder();
     private static final LongAdder COLUMN_JAVA_ONLY_BYPASSES = new LongAdder();
     private static final LongAdder SYNC_NANOS = new LongAdder();
@@ -876,8 +892,22 @@ public final class NativeDensityFunction {
                                       int cellX,
                                       int cellOffset) {
         logStatusOnce();
-        if (!ENABLED || !CELL_ENABLED || cellCaches == null || cellCaches.isEmpty()) return CELL_COLUMNS_UNHANDLED;
-        if (PARITY_ENABLED) return CELL_COLUMNS_UNHANDLED;
+        final boolean stats = STATS_ENABLED;
+        if (stats) COLUMN_BATCH_ENTRIES.increment();
+        if (!ENABLED || !CELL_ENABLED || cellCaches == null || cellCaches.isEmpty()) {
+            if (stats) COLUMN_BATCH_INACTIVE.increment();
+            return CELL_COLUMNS_UNHANDLED;
+        }
+        if (PARITY_ENABLED) {
+            if (stats) COLUMN_BATCH_PARITY_BYPASSES.increment();
+            return CELL_COLUMNS_UNHANDLED;
+        }
+        if (COLUMN_FFM_ENABLED && cellCaches.size() == 1 && cellWidth == 4 && cellHeight == 8
+                && cellCountXZ == 4 && cellCountY == 48 && Backend.FFM != null) {
+            NativeCacheAllInCellAccess cache = (NativeCacheAllInCellAccess) cellCaches.get(0);
+            int result = fillForeignColumn(Backend.FFM, cache, contextProvider, cellX, cellOffset, stats);
+            if (result != CELL_COLUMNS_UNHANDLED) return result;
+        }
         if (arenaKey != null) {
             synchronized (CELL_COLUMN_JAVA_ONLY_ARENAS) {
                 if (CELL_COLUMN_JAVA_ONLY_ARENAS.containsKey(arenaKey)) {
@@ -907,11 +937,16 @@ public final class NativeDensityFunction {
 
             DensityFunction function = access.lattice$noiseFiller();
             if (bypassRootNative(function) || bypassCellNative(function)) {
+                if (stats) COLUMN_BATCH_POLICY_ROOTS.increment();
                 javaAccesses[javaCount++] = access;
                 continue;
             }
             NativeDensityFunction compiled = tryCompileCell(function);
             if (compiled == null || compiled.clearsCachePerCell) {
+                if (stats) {
+                    if (compiled == null) COLUMN_BATCH_NO_PROGRAM_ROOTS.increment();
+                    else COLUMN_BATCH_PER_CELL_CACHE_ROOTS.increment();
+                }
                 javaAccesses[javaCount++] = access;
                 continue;
             }
@@ -934,6 +969,10 @@ public final class NativeDensityFunction {
         boolean nativeColumns = false;
         try {
             if (count > 0) {
+                if (stats) {
+                    COLUMN_BATCH_EVALUATIONS.increment();
+                    COLUMN_BATCH_EVALUATED_ROOTS.add(count);
+                }
                 boolean filledColumns = evaluateInterpolatedColumns(
                         handles,
                         cacheHandles,
@@ -958,6 +997,7 @@ public final class NativeDensityFunction {
                         COLUMN_BATCH_FUNCTIONS.add(count);
                     }
                 } else {
+                    if (stats) COLUMN_BATCH_EVALUATION_FAILURES.increment();
                     for (int i = 0; i < count; i++) {
                         javaAccesses[javaCount++] = nativeAccesses[i];
                     }
@@ -990,9 +1030,35 @@ public final class NativeDensityFunction {
             }
             return nativeColumns ? 1 : 0;
         } catch (RuntimeException | LinkageError e) {
+            if (stats) COLUMN_BATCH_EXCEPTIONS.increment();
             LatticeNative.logFallbackOnce("density_function_cell_columns", e.getMessage());
             return CELL_COLUMNS_UNHANDLED;
         }
+    }
+
+    static int fillForeignColumn(Foreign ffm, NativeCacheAllInCellAccess cache, DensityFunction.ContextProvider provider,
+                                 int cellX, int offset, boolean stats) {
+        DensityFunction root = cache.lattice$noiseFiller();
+        if (bypassRootNative(root) || bypassCellNative(root)) return CELL_COLUMNS_UNHANDLED;
+        try {
+            if (!ffm.column(root, cache)) return CELL_COLUMNS_UNHANDLED;
+        } catch (RuntimeException | LinkageError error) {
+            if (stats) FFM_COLUMN_FAILURES.increment();
+            LatticeNative.logFallbackOnce("density_function_ffm_column", error.getMessage());
+            // NoiseChunk fills the remaining cells in Java and retries at the next X.
+            cache.lattice$setColumnCellX(Integer.MIN_VALUE);
+            root.fillArray(cache.lattice$values(), provider);
+            if (stats) FFM_COLUMN_FALLBACKS.increment();
+            return 1;
+        }
+        System.arraycopy(cache.lattice$columnValues(), offset, cache.lattice$values(), 0, 128);
+        cache.lattice$setColumnCellX(cellX);
+        if (stats) {
+            FFM_COLUMN.increment();
+            COLUMN_BATCH_CALLS.increment();
+            COLUMN_BATCH_FUNCTIONS.increment();
+        }
+        return 1;
     }
 
     private static boolean evaluateInterpolatedColumn(long handle,
@@ -1018,6 +1084,24 @@ public final class NativeDensityFunction {
             LatticeNative.logFallbackOnce("density_function_cell_column_symbol", e.getMessage());
             return false;
         }
+    }
+
+    public static String columnDispatchStats() {
+        return "{entries=" + COLUMN_BATCH_ENTRIES.sum()
+            + ",inactive=" + COLUMN_BATCH_INACTIVE.sum()
+            + ",parityBypasses=" + COLUMN_BATCH_PARITY_BYPASSES.sum()
+            + ",knownJavaOnly=" + COLUMN_JAVA_ONLY_BYPASSES.sum()
+            + ",policyRoots=" + COLUMN_BATCH_POLICY_ROOTS.sum()
+            + ",noProgramRoots=" + COLUMN_BATCH_NO_PROGRAM_ROOTS.sum()
+            + ",perCellCacheRoots=" + COLUMN_BATCH_PER_CELL_CACHE_ROOTS.sum()
+            + ",jniEvaluations=" + COLUMN_BATCH_EVALUATIONS.sum()
+            + ",jniEvaluatedRoots=" + COLUMN_BATCH_EVALUATED_ROOTS.sum()
+            + ",jniEvaluationFailures=" + COLUMN_BATCH_EVALUATION_FAILURES.sum()
+            + ",jniExceptions=" + COLUMN_BATCH_EXCEPTIONS.sum()
+            + ",completed=" + COLUMN_BATCH_CALLS.sum()
+            + ",completedRoots=" + COLUMN_BATCH_FUNCTIONS.sum()
+            + ",ffmRoots=" + FFM_COLUMN.sum() + ",ffmFailures=" + FFM_COLUMN_FAILURES.sum()
+            + ",ffmJavaFallbacks=" + FFM_COLUMN_FALLBACKS.sum() + '}';
     }
 
     private static boolean evaluateInterpolatedColumns(long[] handles,
@@ -1871,6 +1955,7 @@ public final class NativeDensityFunction {
                 + " sliceTemplate=" + SLICE_TEMPLATE_HITS.sum() + '/' + SLICE_TEMPLATE_MISSES.sum()
                 + " climateTemplate=" + CLIMATE_TEMPLATE_HITS.sum() + '/' + CLIMATE_TEMPLATE_MISSES.sum()
                 + " columnBatch=" + COLUMN_BATCH_CALLS.sum() + '/' + COLUMN_BATCH_FUNCTIONS.sum()
+                + " columnDispatch=" + columnDispatchStats()
                 + " columnJavaOnly=" + COLUMN_JAVA_ONLY_BATCHES.sum() + '/' + COLUMN_JAVA_ONLY_BYPASSES.sum()
                 + " cell=" + CELL_SUCCESS.sum() + '/' + CELL_ATTEMPTS.sum()
                 + " cellDirect=" + CELL_DIRECT_SUCCESS.sum() + '/' + CELL_DIRECT_ATTEMPTS.sum()
@@ -1904,6 +1989,9 @@ public final class NativeDensityFunction {
         FFM_GRID.reset();
         FFM_CLIMATE.reset();
         FFM_SLICE.reset();
+        FFM_COLUMN.reset();
+        FFM_COLUMN_FAILURES.reset();
+        FFM_COLUMN_FALLBACKS.reset();
         JNI_SLICE.reset();
         GRID_TEMPLATE_HITS.reset();
         GRID_TEMPLATE_MISSES.reset();
@@ -1945,6 +2033,16 @@ public final class NativeDensityFunction {
         COLUMN_COUNT.reset();
         COLUMN_BATCH_CALLS.reset();
         COLUMN_BATCH_FUNCTIONS.reset();
+        COLUMN_BATCH_ENTRIES.reset();
+        COLUMN_BATCH_INACTIVE.reset();
+        COLUMN_BATCH_PARITY_BYPASSES.reset();
+        COLUMN_BATCH_POLICY_ROOTS.reset();
+        COLUMN_BATCH_NO_PROGRAM_ROOTS.reset();
+        COLUMN_BATCH_PER_CELL_CACHE_ROOTS.reset();
+        COLUMN_BATCH_EVALUATIONS.reset();
+        COLUMN_BATCH_EVALUATED_ROOTS.reset();
+        COLUMN_BATCH_EVALUATION_FAILURES.reset();
+        COLUMN_BATCH_EXCEPTIONS.reset();
         COLUMN_JAVA_ONLY_BATCHES.reset();
         COLUMN_JAVA_ONLY_BYPASSES.reset();
         SYNC_NANOS.reset();

@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "lattice/dispatch.hpp"
+#include "lattice/c_api.h"
+#include "world/gen/densityfunction/overworld_column.hpp"
 #include "world/gen/noise/interpolated_noise.hpp"
 
 namespace lattice::world::gen::densityfunction {
@@ -1297,3 +1300,41 @@ void swap_buffers(CacheState& cache) noexcept {
 }
 
 } // namespace lattice::world::gen::densityfunction
+
+// Borrowed [terrain, toggle, thickness, ridge A, ridge B][X side][Z][Y].
+// Each output cell is laid out in descending Y, ascending X, ascending Z order.
+LATTICE_C_API std::int32_t lattice_density_overworld_column_v1(
+        const double* planes, std::int32_t inputs, double* out, std::int32_t capacity) noexcept {
+    using namespace lattice::world::gen::densityfunction;
+    constexpr int plane = overworld_plane;
+    if (!planes || !out || inputs != overworld_inputs || capacity < overworld_outputs) return 1;
+    const double noodle_min = planes[10 * plane];
+    const double ridge_b_max = planes[10 * plane + 1];
+    for (int i = 0; i < 10 * plane; ++i) {
+        // Leave headroom for three differences, scaling and addition.
+        if (!(std::abs(planes[i]) <= std::numeric_limits<double>::max() / 128.0)) return 2;
+    }
+#if defined(LATTICE_HAS_DENSITY_AVX2)
+    if (lattice::cpu::features().avx2) {
+        overworld_column_avx2(planes, out);
+        return 0;
+    }
+#endif
+    overworld_column(planes, out, [=](const double* lo, const double* hi, double* dest) {
+        const auto lerp = [](double t, double a, double b) { return a + t * (b - a); };
+        for (int z = 0; z < 4; ++z) {
+            const auto sample = [&](int s) { return lerp(z * 0.25, lo[s], hi[s]); };
+            const double v = std::clamp(sample(0) * 0.64, -1.0, 1.0);
+            const double terrain = v * 0.5 - v * v * v / 24.0;
+            const double toggle = sample(1);
+            const double a = std::abs(sample(3));
+            const double ridge = a > ridge_b_max ? a : std::max(a, std::abs(sample(4)));
+            const double noodle = toggle >= -1000000.0 && toggle < 0.0 ? 64.0 : sample(2) + ridge * 1.5;
+            // Math.min prefers negative zero for equal zero operands.
+            dest[z] = terrain < noodle_min || terrain < noodle
+                || (terrain == noodle && std::signbit(terrain))
+                ? terrain : noodle;
+        }
+    });
+    return 0;
+}

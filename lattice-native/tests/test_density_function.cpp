@@ -10,6 +10,7 @@
 
 #include "lattice/dispatch.hpp"
 #include "world/gen/densityfunction/density_function.hpp"
+#include "world/gen/densityfunction/overworld_column.hpp"
 #include "world/gen/noise/double_perlin_noise.hpp"
 #include "world/gen/noise/simplex_noise.hpp"
 
@@ -41,6 +42,29 @@ PerlinNoiseSampler oct(std::uint8_t seed) {
 }
 
 } // namespace
+
+TEST_CASE("density: overworld column checks all borrowed ranges before writing") {
+    std::vector<double> input(overworld_inputs, 0.0);
+    std::vector<double> output(overworld_outputs + 1, 42.0);
+    const auto call = [&](int n, int capacity) {
+        return lattice_density_overworld_column_v1(input.data(), n, output.data(), capacity);
+    };
+    CHECK(lattice_density_overworld_column_v1(nullptr, overworld_inputs, output.data(), overworld_outputs) == 1);
+    CHECK(lattice_density_overworld_column_v1(input.data(), overworld_inputs, nullptr, overworld_outputs) == 1);
+    CHECK(call(overworld_inputs - 1, overworld_outputs) == 1);
+    CHECK(call(overworld_inputs + 1, overworld_outputs) == 1);
+    CHECK(call(overworld_inputs, overworld_outputs - 1) == 1);
+    for (double invalid : {NAN, INFINITY, -INFINITY}) {
+        input[10 * overworld_plane - 1] = invalid;
+        CHECK(call(overworld_inputs, overworld_outputs) == 2);
+    }
+    CHECK(output == std::vector<double>(output.size(), 42.0));
+    input[10 * overworld_plane - 1] = 0.0;
+    CHECK(call(overworld_inputs, overworld_outputs + 1) == 0);
+    CHECK(output.back() == 42.0);
+    output.pop_back();
+    CHECK(output == std::vector<double>(overworld_outputs, 0.0));
+}
 
 TEST_CASE("density: constant") {
     auto a = make_constant(42.0);

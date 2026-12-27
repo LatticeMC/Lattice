@@ -1,4 +1,5 @@
 #include "world/gen/densityfunction/density_function.hpp"
+#include "world/gen/densityfunction/overworld_column.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -870,6 +871,39 @@ bool evaluate_y_column_avx2(const NodeArena& arena, NodeRef root,
             record_avx2_reject(cache, n.kind);
             return false;
     }
+}
+
+void overworld_column_avx2(const double* planes, double* out) noexcept {
+    const auto noodle_min = _mm256_set1_pd(planes[10 * overworld_plane]);
+    const auto ridge_b_max = _mm256_set1_pd(planes[10 * overworld_plane + 1]);
+    const auto fractions = _mm256_setr_pd(0.0, 0.25, 0.5, 0.75);
+    overworld_column(planes, out, [=](const double* lo, const double* hi, double* dest) {
+        const auto sample = [&](int s) {
+            return _mm256_add_pd(_mm256_set1_pd(lo[s]),
+                _mm256_mul_pd(fractions, _mm256_set1_pd(hi[s] - lo[s])));
+        };
+        const auto v = _mm256_max_pd(_mm256_set1_pd(-1.0), _mm256_min_pd(_mm256_set1_pd(1.0),
+            _mm256_mul_pd(sample(0), _mm256_set1_pd(0.64))));
+        const auto cube = _mm256_mul_pd(_mm256_mul_pd(v, v), v);
+        const auto terrain = _mm256_sub_pd(_mm256_mul_pd(v, _mm256_set1_pd(0.5)),
+                                            _mm256_div_pd(cube, _mm256_set1_pd(24.0)));
+        const auto toggle = sample(1);
+        const auto inside = _mm256_and_pd(_mm256_cmp_pd(toggle, _mm256_set1_pd(-1000000.0), _CMP_GE_OQ),
+                                          _mm256_cmp_pd(toggle, _mm256_setzero_pd(), _CMP_LT_OQ));
+        const auto skip = _mm256_or_pd(inside, _mm256_cmp_pd(terrain, noodle_min, _CMP_LT_OQ));
+        if (_mm256_movemask_pd(skip) == 15) {
+            _mm256_storeu_pd(dest, terrain);
+            return;
+        }
+        const auto a = _mm256_andnot_pd(_mm256_set1_pd(-0.0), sample(3));
+        const auto b = _mm256_andnot_pd(_mm256_set1_pd(-0.0), sample(4));
+        const auto ridge = _mm256_blendv_pd(_mm256_max_pd(a, b), a, _mm256_cmp_pd(a, ridge_b_max, _CMP_GT_OQ));
+        const auto noodle = _mm256_add_pd(sample(2), _mm256_mul_pd(ridge, _mm256_set1_pd(1.5)));
+        // Equal finite values have identical bits except for signed zero.
+        const auto minimum = _mm256_blendv_pd(_mm256_min_pd(terrain, noodle), _mm256_or_pd(terrain, noodle),
+                                               _mm256_cmp_pd(terrain, noodle, _CMP_EQ_OQ));
+        _mm256_storeu_pd(dest, _mm256_blendv_pd(minimum, terrain, skip));
+    });
 }
 
 } // namespace lattice::world::gen::densityfunction
