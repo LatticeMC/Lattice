@@ -1,7 +1,7 @@
 package com.latticemc.lattice.nativelib;
 
 import java.lang.reflect.Method;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,12 +35,16 @@ final class NativeDensityGridKey {
         }
     };
 
-    private final List<Object> parts;
+    private final Object[] objects;
+    private final long[] bits;
+    private final int size;
     private final int hash;
 
-    private NativeDensityGridKey(List<Object> parts) {
-        this.parts = parts;
-        this.hash = this.parts.hashCode();
+    private NativeDensityGridKey(Object[] objects, long[] bits, int size, int hash) {
+        this.objects = objects;
+        this.bits = bits;
+        this.size = size;
+        this.hash = hash;
     }
 
     static NativeDensityGridKey create(DensityFunction function) {
@@ -56,26 +60,25 @@ final class NativeDensityGridKey {
 
     @Override public int hashCode() { return hash; }
     @Override public boolean equals(Object other) {
-        return other instanceof NativeDensityGridKey key && parts.equals(key.parts);
-    }
-
-    private record Reference(int index) {}
-    private record DoubleBits(long bits) {}
-    private record FloatBits(int bits) {}
-
-    // 保留实际 NormalNoise，不只保留 identityHashCode；也为 native sampler 提供强生命周期锚点。
-    private static final class Identity {
-        private final Object value;
-        private Identity(Object value) { this.value = value; }
-        @Override public int hashCode() { return System.identityHashCode(value); }
-        @Override public boolean equals(Object other) {
-            return other instanceof Identity identity && value == identity.value;
+        if (!(other instanceof NativeDensityGridKey key) || hash != key.hash || size != key.size) return false;
+        for (int i = 0; i < size; i++) {
+            if (objects[i] != key.objects[i] || bits[i] != key.bits[i]) return false;
         }
+        return true;
     }
+
+    private enum Scalar { REFERENCE, DOUBLE, FLOAT, INTEGER }
 
     static final class Builder implements AutoCloseable {
         private static final Object[] NO_ARGUMENTS = {};
-        private List<Object> parts = new ArrayList<>();
+        private static final int INITIAL_CAPACITY = 64;
+        private static final int MAX_PARTS = 65_536;
+        // 对象列只含类型标记、枚举、标量标签和采样器，全部按身份比较。
+        // 保留实际采样器也为原生程序中的 sampler 提供强生命周期锚点。
+        private Object[] objects = new Object[INITIAL_CAPACITY];
+        private long[] bits = new long[INITIAL_CAPACITY];
+        private int size;
+        private int hash = 1;
         private String reason = "key-budget-or-cycle";
         private IdentityHashMap<DensityFunction, Integer> references = new IdentityHashMap<>();
         private final IdentityHashMap<DensityFunction, Boolean> active = new IdentityHashMap<>();
@@ -97,32 +100,46 @@ final class NativeDensityGridKey {
 
         // 临时键只传给线程私有映射的 get。只有未命中时才复制并保留快照。
         NativeDensityFunction lookup(Map<NativeDensityGridKey, NativeDensityFunction> entries) {
-            return entries.get(new NativeDensityGridKey(parts));
+            return entries.get(new NativeDensityGridKey(objects, bits, size, hash));
         }
 
         NativeDensityGridKey snapshot() {
-            return new NativeDensityGridKey(List.copyOf(parts));
+            return new NativeDensityGridKey(Arrays.copyOf(objects, size), Arrays.copyOf(bits, size), size, hash);
         }
 
         @Override public void close() {
-            if (parts.size() > 8192) {
-                parts = new ArrayList<>();
+            if (size > 8192) {
+                objects = new Object[INITIAL_CAPACITY];
+                bits = new long[INITIAL_CAPACITY];
                 references = new IdentityHashMap<>();
             } else {
-                parts.clear();
+                Arrays.fill(objects, 0, size, null);
                 references.clear();
             }
             active.clear();
+            size = 0;
+            hash = 1;
             busy = false;
         }
 
+        private void append(Object object, long rawBits) {
+            if (size == objects.length) {
+                int capacity = Math.min(MAX_PARTS, objects.length * 2);
+                objects = Arrays.copyOf(objects, capacity);
+                bits = Arrays.copyOf(bits, capacity);
+            }
+            objects[size] = object;
+            bits[size++] = rawBits;
+            hash = 31 * (31 * hash + System.identityHashCode(object)) + Long.hashCode(rawBits);
+        }
+
         private boolean visit(Object value, int depth) throws ReflectiveOperationException {
-            if (value == null || depth > 256 || parts.size() >= 65_536) return false;
+            if (value == null || depth > 256 || size >= MAX_PARTS) return false;
             Class<?> type = value.getClass();
             String name = type.getName();
             // 只接受固定返回 1/0 的静态 singleton；NoiseChunk 的动态 blend 仍拒绝。
             if (name.equals(DF + "BlendAlpha") || name.equals(DF + "BlendOffset")) {
-                parts.add(value);
+                append(value, 0);
                 return true;
             }
             if (value instanceof DensityFunction function) {
@@ -130,14 +147,14 @@ final class NativeDensityGridKey {
                 if (active.containsKey(function)) return false;
                 Integer previous = references.get(function);
                 if (previous != null) {
-                    parts.add(new Reference(previous));
+                    append(Scalar.REFERENCE, previous);
                     return true;
                 }
                 references.put(function, references.size());
                 active.put(function, Boolean.TRUE);
                 boolean accepted;
                 if (WRAPPERS.contains(name)) {
-                    parts.add(type);
+                    append(type, 0);
                     accepted = visit(((DensityFunctions.MarkerOrMarked) function).wrapped(), depth + 1);
                 } else {
                     accepted = record(value, depth);
@@ -147,37 +164,38 @@ final class NativeDensityGridKey {
             }
             if (value instanceof DensityFunction.NoiseHolder noise) {
                 if (noise.noise() == null) return false;
-                parts.add(new Identity(noise.noise()));
+                append(noise.noise(), 0);
                 return true;
             }
-            if (value instanceof Double number) parts.add(new DoubleBits(Double.doubleToRawLongBits(number)));
-            else if (value instanceof Float number) parts.add(new FloatBits(Float.floatToRawIntBits(number)));
-            else if (value instanceof Integer || value instanceof Enum<?>) parts.add(value);
+            if (value instanceof Double number) append(Scalar.DOUBLE, Double.doubleToRawLongBits(number));
+            else if (value instanceof Float number) append(Scalar.FLOAT, Float.floatToRawIntBits(number));
+            else if (value instanceof Integer number) append(Scalar.INTEGER, number);
+            else if (value instanceof Enum<?>) append(value, 0);
             else if (value instanceof float[] array) {
-                if (array.length > 65_536 - parts.size() - 2) return false;
-                parts.add(float[].class);
-                parts.add(array.length);
-                for (float number : array) parts.add(new FloatBits(Float.floatToRawIntBits(number)));
+                if (array.length > MAX_PARTS - size - 2) return false;
+                append(float[].class, 0);
+                append(Scalar.INTEGER, array.length);
+                for (float number : array) append(Scalar.FLOAT, Float.floatToRawIntBits(number));
             } else if (value instanceof List<?> list) {
-                if (list.size() > 65_536 - parts.size() - 2) return false;
-                parts.add(List.class);
-                parts.add(list.size());
+                if (list.size() > MAX_PARTS - size - 2) return false;
+                append(List.class, 0);
+                append(Scalar.INTEGER, list.size());
                 for (Object item : list) if (!visit(item, depth + 1)) return false;
             } else if (value instanceof Holder.Direct<?> holder) {
-                parts.add(Holder.Direct.class);
+                append(Holder.Direct.class, 0);
                 return visit(holder.value(), depth + 1);
             } else if (RECORDS.contains(name)) {
                 return record(value, depth);
             } else { reason = name; return false; }
-            return parts.size() <= 65_536;
+            return true;
         }
 
         private boolean record(Object value, int depth) throws ReflectiveOperationException {
-            parts.add(value.getClass());
+            append(value.getClass(), 0);
             for (Method component : COMPONENTS.get(value.getClass())) {
                 if (!visit(component.invoke(value, NO_ARGUMENTS), depth + 1)) return false;
             }
-            return parts.size() <= 65_536;
+            return true;
         }
     }
 }

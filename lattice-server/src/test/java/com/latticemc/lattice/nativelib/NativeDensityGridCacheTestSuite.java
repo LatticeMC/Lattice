@@ -85,7 +85,7 @@ class NativeDensityGridCacheTestSuite {
             assertEquals(expected, outer.snapshot());
         }
         assertNull(builder.open(DensityFunctions.add(gradient(), DensityFunctions.interpolated(gradient()))));
-        assertTrue(((List<?>) field(builder, "parts")).isEmpty());
+        assertTrue(Arrays.stream((Object[]) field(builder, "objects")).allMatch(value -> value == null));
         assertTrue(((Map<?, ?>) field(builder, "references")).isEmpty());
         assertTrue(((Map<?, ?>) field(builder, "active")).isEmpty());
         try (var next = builder.open(DensityFunctions.add(gradient(), gradient()))) {
@@ -114,6 +114,15 @@ class NativeDensityGridCacheTestSuite {
             NativeDensityGridKey.create(DensityFunctions.add(gradient(), gradient())));
         assertNotEquals(NativeDensityGridKey.create(DensityFunctions.blendAlpha()),
             NativeDensityGridKey.create(DensityFunctions.blendOffset()));
+    }
+
+    @Test void equalHashesStillCompareRawBits() {
+        var first = NativeDensityGridKey.create(DensityFunctions.constant(Double.longBitsToDouble(0x7ff8000000000000L)));
+        var second = NativeDensityGridKey.create(DensityFunctions.constant(Double.longBitsToDouble(0x7ff8000100000001L)));
+        assertNotNull(first);
+        assertNotNull(second);
+        assertEquals(first.hashCode(), second.hashCode());
+        assertNotEquals(first, second);
     }
 
     @Test void unknownAndExternalStateNeverBecomeKeys() {
@@ -292,9 +301,7 @@ class NativeDensityGridCacheTestSuite {
         });
         NativeDensityGridKey key = NativeDensityGridKey.create(function);
         assertNotNull(key);
-        List<?> parts = (List<?>) field(key, "parts");
-        Object identity = parts.stream().filter(p -> p.getClass().getSimpleName().equals("Identity")).findFirst().orElseThrow();
-        assertSame(noise, field(identity, "value"));
+        assertTrue(Arrays.stream((Object[]) field(key, "objects")).anyMatch(value -> value == noise));
         DensityFunction different = source.mapAll(new DensityFunction.Visitor() {
             @Override public DensityFunction apply(DensityFunction value) { return value; }
             @Override public DensityFunction.NoiseHolder visitNoise(DensityFunction.NoiseHolder value) {
