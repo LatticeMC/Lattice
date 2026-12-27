@@ -22,7 +22,9 @@ import org.geysermc.mcprotocollib.protocol.packet.configuration.clientbound.Clie
 import org.geysermc.mcprotocollib.protocol.packet.configuration.clientbound.ClientboundSelectKnownPacks;
 import org.geysermc.mcprotocollib.protocol.packet.configuration.serverbound.ServerboundFinishConfigurationPacket;
 import org.geysermc.mcprotocollib.protocol.packet.configuration.serverbound.ServerboundSelectKnownPacks;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.ClientboundAddEntityPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.player.ClientboundPlayerPositionPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.level.ClientboundLevelChunkWithLightPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.level.ServerboundAcceptTeleportationPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundMovePlayerPosPacket;
 import org.geysermc.mcprotocollib.protocol.packet.login.clientbound.ClientboundLoginFinishedPacket;
@@ -475,6 +477,7 @@ public final class ActivationBenchBotRunner {
     }
 
     private static final class BotState {
+        private static final boolean MEASURE_ARRIVALS = Boolean.getBoolean("lattice.activationBench.measureArrivals");
         private final String name;
         private final CountDownLatch loginLatch;
         private final List<ConnectionEvent> connectionEvents = Collections.synchronizedList(new ArrayList<>());
@@ -491,6 +494,8 @@ public final class ActivationBenchBotRunner {
         private volatile ProtocolState lastOutboundState;
         private volatile int configurationPacketsDropped;
         private volatile Coordinates latestCoordinates;
+        private final List<Arrival> arrivals = new ArrayList<>();
+        private Arrival currentArrival;
 
         private final MovePattern movePattern;
         private final double moveRange;
@@ -533,6 +538,10 @@ public final class ActivationBenchBotRunner {
                         finishConfiguration(current);
                     } else if (packet instanceof ClientboundPlayerPositionPacket teleport) {
                         handleTeleport(teleport);
+                    } else if (MEASURE_ARRIVALS && packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+                        recordArrival(chunk.getX(), chunk.getZ(), false);
+                    } else if (MEASURE_ARRIVALS && packet instanceof ClientboundAddEntityPacket entity) {
+                        recordArrival(chunkCoordinate(entity.getX()), chunkCoordinate(entity.getZ()), true);
                     }
                     recordProtocolStateIfChanged(current);
                 }
@@ -652,6 +661,7 @@ public final class ActivationBenchBotRunner {
         }
 
         private void handleTeleport(ClientboundPlayerPositionPacket packet) {
+            final long receivedNanos = MEASURE_ARRIVALS ? System.nanoTime() : 0L;
             Coordinates base = latestCoordinates;
             if (base == null && (relative(packet, PositionElement.X)
                 || relative(packet, PositionElement.Y)
@@ -668,6 +678,12 @@ public final class ActivationBenchBotRunner {
             double y = relative(packet, PositionElement.Y) ? base.y + position.getY() : position.getY();
             double z = relative(packet, PositionElement.Z) ? base.z + position.getZ() : position.getZ();
             Coordinates serverCoordinates = new Coordinates(x, y, z);
+            if (MEASURE_ARRIVALS) {
+                synchronized (arrivals) {
+                    currentArrival = new Arrival(packet.getId(), chunkCoordinate(x), chunkCoordinate(z), receivedNanos);
+                    arrivals.add(currentArrival);
+                }
+            }
             send(new ServerboundAcceptTeleportationPacket(packet.getId()));
             latestCoordinates = serverCoordinates;
             if (this.movePattern != MovePattern.NONE) {
@@ -684,6 +700,24 @@ public final class ActivationBenchBotRunner {
             sendMoveAtLatest();
             teleports.add(new TeleportEvent(Instant.now().toString(), packet.getId(), serverCoordinates,
                 serverCoordinates, latestCoordinates));
+        }
+
+        private static int chunkCoordinate(double position) {
+            return ((int) Math.floor(position)) >> 4;
+        }
+
+        private void recordArrival(int x, int z, boolean entity) {
+            synchronized (arrivals) {
+                Arrival arrival = currentArrival;
+                if (arrival == null) return;
+                if (entity) {
+                    if (arrival.entityNanos < 0 && Math.abs(x - arrival.x) <= 2 && Math.abs(z - arrival.z) <= 2) {
+                        arrival.entityNanos = System.nanoTime() - arrival.teleportNanos;
+                    }
+                } else if (arrival.chunkNanos < 0 && x == arrival.x && z == arrival.z) {
+                    arrival.chunkNanos = System.nanoTime() - arrival.teleportNanos;
+                }
+            }
         }
 
         private static boolean relative(ClientboundPlayerPositionPacket packet, PositionElement element) {
@@ -755,11 +789,31 @@ public final class ActivationBenchBotRunner {
 
         private BotSnapshot snapshot() {
             recordProtocolStateIfChanged();
+            List<ArrivalSnapshot> arrivalSnapshots;
+            synchronized (arrivals) {
+                arrivalSnapshots = arrivals.stream().map(a -> new ArrivalSnapshot(a.id, a.x, a.z, a.chunkNanos, a.entityNanos)).toList();
+            }
             return new BotSnapshot(name, loginComplete, session != null && session.isConnected(), latestCoordinates,
                 new ArrayList<>(connectionEvents), new ArrayList<>(disconnectErrors), new ArrayList<>(teleports),
-                new ArrayList<>(configurationPackets), configurationPacketsDropped, new ArrayList<>(protocolStateEvents));
+                new ArrayList<>(configurationPackets), configurationPacketsDropped, new ArrayList<>(protocolStateEvents), arrivalSnapshots);
         }
     }
+
+    private static final class Arrival {
+        final int id, x, z;
+        final long teleportNanos;
+        long chunkNanos = -1L;
+        long entityNanos = -1L;
+
+        Arrival(int id, int x, int z, long teleportNanos) {
+            this.id = id;
+            this.x = x;
+            this.z = z;
+            this.teleportNanos = teleportNanos;
+        }
+    }
+
+    private record ArrivalSnapshot(int teleportId, int chunkX, int chunkZ, long chunkNanos, long entityNanos) {}
 
     private record Coordinates(double x, double y, double z) {
     }
@@ -780,7 +834,8 @@ public final class ActivationBenchBotRunner {
     private record BotSnapshot(String name, boolean loginComplete, boolean connected, Coordinates latestCoordinates,
                                List<ConnectionEvent> connectionEvents, List<String> disconnectErrors,
                                List<TeleportEvent> teleports, List<ConfigurationPacketRun> configurationPackets,
-                               int configurationPacketsDropped, List<ProtocolStateEvent> protocolStateEvents) {
+                               int configurationPacketsDropped, List<ProtocolStateEvent> protocolStateEvents,
+                               List<ArrivalSnapshot> arrivals) {
     }
 
     private static final class Result {
@@ -886,6 +941,14 @@ public final class ActivationBenchBotRunner {
                     .append(coordinates(teleport.serverCoordinates)).append(",\"targetCoordinates\":")
                     .append(coordinates(teleport.targetCoordinates)).append(",\"latestCoordinates\":")
                     .append(coordinates(teleport.latestCoordinates)).append('}');
+            }
+            json.append("],\"arrivals\":[");
+            for (int index = 0; index < bot.arrivals.size(); index++) {
+                if (index > 0) json.append(',');
+                ArrivalSnapshot arrival = bot.arrivals.get(index);
+                json.append("{\"teleportId\":").append(arrival.teleportId).append(",\"chunkX\":").append(arrival.chunkX)
+                    .append(",\"chunkZ\":").append(arrival.chunkZ).append(",\"chunkNanos\":").append(arrival.chunkNanos)
+                    .append(",\"entityNanos\":").append(arrival.entityNanos).append('}');
             }
             json.append("],\"configurationPackets\":[");
             for (int index = 0; index < bot.configurationPackets.size(); index++) {
