@@ -31,6 +31,17 @@ class NativeDensityColumnDispatchTestSuite {
     }
 
     @Test
+    void reuseChoosesFirstAdequateBufferWithoutDroppingSmallerOnes() {
+        double[] large = new double[256];
+        double[] small = new double[64];
+        NativeDensityFunction.releaseDirectCellColumnBuffer(large);
+        NativeDensityFunction.releaseDirectCellColumnBuffer(small);
+        assertSame(large, NativeDensityFunction.acquireDirectCellColumnBuffer(128));
+        assertSame(small, NativeDensityFunction.acquireDirectCellColumnBuffer(64));
+        assertNotSame(small, NativeDensityFunction.acquireDirectCellColumnBuffer(64));
+    }
+
+    @Test
     void unavailableOrUnmatchedLeavesExistingDispatchUntouched() {
         when(foreign.column(root, cache)).thenReturn(false);
         assertEquals(NativeDensityFunction.CELL_COLUMNS_UNHANDLED, fill());

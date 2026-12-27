@@ -761,6 +761,7 @@ public final class NativeDensityFunction {
 
     public static double[] acquireDirectCellColumnBuffer(int requiredLength) {
         ArrayDeque<double[]> pool = DIRECT_CELL_COLUMN_POOL.get();
+        if (!pool.isEmpty() && pool.getFirst().length >= requiredLength) return pool.removeFirst();
         for (java.util.Iterator<double[]> iterator = pool.iterator(); iterator.hasNext();) {
             double[] candidate = iterator.next();
             if (candidate.length >= requiredLength) {
@@ -1039,7 +1040,8 @@ public final class NativeDensityFunction {
     static int fillForeignColumn(Foreign ffm, NativeCacheAllInCellAccess cache, DensityFunction.ContextProvider provider,
                                  int cellX, int offset, boolean stats) {
         DensityFunction root = cache.lattice$noiseFiller();
-        if (bypassRootNative(root) || bypassCellNative(root)) return CELL_COLUMNS_UNHANDLED;
+        // Do not pin a chunk in LAST_CELL_BYPASS for a one-shot identity check.
+        if (bypassRootNative(root) || root instanceof NativeCacheAllInCellAccess) return CELL_COLUMNS_UNHANDLED;
         try {
             if (!ffm.column(root, cache)) return CELL_COLUMNS_UNHANDLED;
         } catch (RuntimeException | LinkageError error) {

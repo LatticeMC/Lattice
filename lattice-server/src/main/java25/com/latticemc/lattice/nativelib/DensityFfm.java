@@ -23,16 +23,19 @@ final class DensityFfm implements NativeDensityFunction.Foreign {
     private static final int COLUMN_VALUES = 4 * 48 * 128;
     private static final int INPUT_BYTES = OverworldDensityColumn.INPUT_VALUES * Double.BYTES;
     // One fixed-size staging area per participating worker. No graph or chunk is retained.
-    private static final ThreadLocal<MemorySegment> COLUMN_SCRATCH = ThreadLocal.withInitial(
-            () -> Arena.ofAuto().allocate(INPUT_BYTES + COLUMN_VALUES * Double.BYTES, Double.BYTES));
+    private record ColumnScratch(MemorySegment input, MemorySegment output) {}
+    private static final ThreadLocal<ColumnScratch> COLUMN_SCRATCH = ThreadLocal.withInitial(() -> {
+        MemorySegment buffer = Arena.ofAuto().allocate(INPUT_BYTES + COLUMN_VALUES * Double.BYTES, Double.BYTES);
+        return new ColumnScratch(buffer.asSlice(0, INPUT_BYTES), buffer.asSlice(INPUT_BYTES));
+    });
 
     @Override
     public boolean column(DensityFunction root, NativeCacheAllInCellAccess cache) {
         if (COLUMN == null) return false;
-        MemorySegment buffer = COLUMN_SCRATCH.get();
-        MemorySegment input = buffer.asSlice(0, INPUT_BYTES);
+        ColumnScratch scratch = COLUMN_SCRATCH.get();
+        MemorySegment input = scratch.input();
         if (!OverworldDensityColumn.pack(root, input)) return false;
-        MemorySegment output = buffer.asSlice(INPUT_BYTES);
+        MemorySegment output = scratch.output();
         try {
             check((int) COLUMN.invokeExact(input, OverworldDensityColumn.INPUT_VALUES, output, COLUMN_VALUES));
         } catch (Throwable error) {
