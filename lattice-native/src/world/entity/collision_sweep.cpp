@@ -245,8 +245,8 @@ void adjust_movement_soa(const double* moving, double* out_movement,
                          const double* obstacles, std::size_t obstacle_count,
                          bool yzx_order) noexcept {
     if (!moving || !out_movement || !obstacles || obstacle_count == 0) return;
-    const auto& f = lattice::cpu::features();
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    const auto& f = lattice::cpu::features();
     if (f.avx512f) {
         adjust_movement_soa_avx512(moving, out_movement, obstacles, obstacle_count, yzx_order);
         return;
@@ -263,8 +263,8 @@ bool adjust_movement_hardware_gather(const double* moving, double* out_movement,
                                      const double* obstacles, std::size_t obstacle_count,
                                      bool yzx_order) noexcept {
     if (!moving || !out_movement || !obstacles || obstacle_count == 0) return false;
-    const auto& f = lattice::cpu::features();
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    const auto& f = lattice::cpu::features();
     if (f.avx512f) {
         adjust_movement_gather_avx512(moving, out_movement, obstacles, obstacle_count, yzx_order);
         return true;
@@ -274,7 +274,7 @@ bool adjust_movement_hardware_gather(const double* moving, double* out_movement,
         return true;
     }
 #else
-    (void)f;
+    (void)yzx_order;
 #endif
     return false;
 }
