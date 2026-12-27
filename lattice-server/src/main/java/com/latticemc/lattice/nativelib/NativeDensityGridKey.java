@@ -1,6 +1,8 @@
 package com.latticemc.lattice.nativelib;
 
-import java.lang.reflect.Method;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -23,15 +25,25 @@ final class NativeDensityGridKey {
             "net.minecraft.world.level.levelgen.NoiseChunk$Cache2D",
             "net.minecraft.world.level.levelgen.NoiseChunk$CacheOnce",
             "net.minecraft.world.level.levelgen.NoiseChunk$FlatCache");
-    private static final ClassValue<Method[]> COMPONENTS = new ClassValue<>() {
-        @Override protected Method[] computeValue(Class<?> type) {
+    private record Component(MethodHandle accessor, Class<?> returnType) {}
+
+    private static final ClassValue<Component[]> COMPONENTS = new ClassValue<>() {
+        @Override protected Component[] computeValue(Class<?> type) {
             var components = type.getRecordComponents();
-            Method[] methods = new Method[components.length];
-            for (int i = 0; i < methods.length; i++) {
-                methods[i] = components[i].getAccessor();
-                methods[i].setAccessible(true);
+            Component[] accessors = new Component[components.length];
+            try {
+                var lookup = MethodHandles.privateLookupIn(type, MethodHandles.lookup());
+                for (int i = 0; i < accessors.length; i++) {
+                    var component = components[i];
+                    Class<?> result = component.getType();
+                    Class<?> signature = result == double.class || result == float.class || result == int.class ? result : Object.class;
+                    var accessor = lookup.unreflect(component.getAccessor()).asType(MethodType.methodType(signature, Object.class));
+                    accessors[i] = new Component(accessor, signature);
+                }
+            } catch (IllegalAccessException error) {
+                throw new IllegalStateException("Cannot inspect native grid key for " + type.getName(), error);
             }
-            return methods;
+            return accessors;
         }
     };
 
@@ -70,7 +82,6 @@ final class NativeDensityGridKey {
     private enum Scalar { REFERENCE, DOUBLE, FLOAT, INTEGER }
 
     static final class Builder implements AutoCloseable {
-        private static final Object[] NO_ARGUMENTS = {};
         private static final int INITIAL_CAPACITY = 64;
         private static final int MAX_PARTS = 65_536;
         // 对象列只含类型标记、枚举、标量标签和采样器，全部按身份比较。
@@ -192,10 +203,27 @@ final class NativeDensityGridKey {
 
         private boolean record(Object value, int depth) throws ReflectiveOperationException {
             append(value.getClass(), 0);
-            for (Method component : COMPONENTS.get(value.getClass())) {
-                if (!visit(component.invoke(value, NO_ARGUMENTS), depth + 1)) return false;
+            for (Component component : COMPONENTS.get(value.getClass())) {
+                if (!visitComponent(component, value, depth + 1)) return false;
             }
             return true;
+        }
+
+        private boolean visitComponent(Component component, Object value, int depth) throws ReflectiveOperationException {
+            if (depth > 256 || size >= MAX_PARTS) return false;
+            MethodHandle accessor = component.accessor();
+            Class<?> type = component.returnType();
+            try {
+                if (type == double.class) append(Scalar.DOUBLE, Double.doubleToRawLongBits((double) accessor.invokeExact(value)));
+                else if (type == float.class) append(Scalar.FLOAT, Float.floatToRawIntBits((float) accessor.invokeExact(value)));
+                else if (type == int.class) append(Scalar.INTEGER, (int) accessor.invokeExact(value));
+                else return visit((Object) accessor.invokeExact(value), depth);
+                return true;
+            } catch (RuntimeException | Error error) {
+                throw error;
+            } catch (Throwable error) {
+                throw new ReflectiveOperationException(error);
+            }
         }
     }
 }
