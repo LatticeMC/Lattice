@@ -212,19 +212,28 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         long[] times = new long[config.sampleCount];
         long[] bodyBytes = new long[times.length];
         long[] fullBytes = new long[times.length];
+        long[] constructionBytes = new long[times.length];
+        long[] sliceBytes = new long[times.length];
         ColumnMeasurement measurement = new ColumnMeasurement();
         double checksum = 0;
         for (int i = -config.warmupRounds; i < times.length; i++) {
             measurement.nanos = measurement.bytes = 0;
+            measurement.sliceBytes = 0;
+            long construction = 0;
             checksum = 0;
             NativeDensityFunction.resetStats();
             long startBytes = measurement.allocated();
             for (int j = 0; j < items; j++) {
-                checksum += readColumns(newChunk(random, j, shape), shape, null, measurement);
+                long before = measurement.allocated();
+                NoiseChunk chunk = newChunk(random, j, shape);
+                construction += measurement.allocated() - before;
+                checksum += readColumns(chunk, shape, null, measurement);
             }
             if (i >= 0) {
                 fullBytes[i] = (measurement.allocated() - startBytes) / items;
                 bodyBytes[i] = measurement.bytes / items;
+                constructionBytes[i] = construction / items;
+                sliceBytes[i] = measurement.sliceBytes / items;
                 times[i] = measurement.nanos / items;
             }
             long expected = mode.nativeEnabled && expectColumnFfm() ? (long) items * shape.cellCountXZ * shape.cacheRoots : 0;
@@ -234,14 +243,17 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         }
         System.out.printf("COLUMN_BODY mode=%s items=%d workers=1 p50Ns=%d p95Ns=%d checksum=%a %s%n", mode.label,
             items, percentile(times, 0.50), percentile(times, 0.95), checksum, NativeDensityFunction.columnDispatchStats());
-        System.out.printf("COLUMN_HEAP mode=%s items=%d workers=1 bodyBytesPerChunk=%d fullBytesPerChunk=%d statistic=p50%n",
-            mode.label, items, percentile(bodyBytes, 0.50), percentile(fullBytes, 0.50));
+        System.out.printf("COLUMN_HEAP mode=%s items=%d workers=1 bodyBytesPerChunk=%d fullBytesPerChunk=%d "
+                + "constructionBytesPerChunk=%d sliceBytesPerChunk=%d statistic=p50%n",
+            mode.label, items, percentile(bodyBytes, 0.50), percentile(fullBytes, 0.50),
+            percentile(constructionBytes, 0.50), percentile(sliceBytes, 0.50));
     }
 
     private static final class ColumnMeasurement {
         private final ThreadMXBean bean;
         private long nanos;
         private long bytes;
+        private long sliceBytes;
 
         ColumnMeasurement() {
             if (!(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean mx) || !mx.isThreadAllocatedMemorySupported()) {
@@ -685,11 +697,15 @@ public final class NativeDensityFunctionWorldgenBenchmark {
     private static double readColumns(NoiseChunk chunk, Shape shape, double[] snapshot, ColumnMeasurement measurement) {
         int offset = 0;
         double checksum = 0.0;
+        long beforeSlice = measurement == null ? 0 : measurement.allocated();
         chunk.initializeForFirstCellX();
+        if (measurement != null) measurement.sliceBytes += measurement.allocated() - beforeSlice;
         try {
             for (int x = 0; x < shape.cellCountXZ; x++) {
+                if (measurement != null) beforeSlice = measurement.allocated();
                 chunk.advanceCellX(x);
                 long startBytes = measurement == null ? 0 : measurement.allocated();
+                if (measurement != null) measurement.sliceBytes += startBytes - beforeSlice;
                 long start = measurement == null ? 0 : System.nanoTime();
                 for (int z = 0; z < shape.cellCountXZ; z++) {
                     for (int y = shape.cellCountY - 1; y >= 0; y--) {
