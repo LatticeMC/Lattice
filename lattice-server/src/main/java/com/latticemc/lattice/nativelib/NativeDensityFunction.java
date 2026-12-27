@@ -1515,15 +1515,22 @@ public final class NativeDensityFunction {
 
     /** 独立构图的编译覆盖统计；不安装程序、不改变生产开关或复用线程缓存。 */
     public static CompilerStats compilerStats(DensityFunction function) {
+        return compilerDiagnostics(function).stats();
+    }
+
+    public record CompilerDiagnostics(CompilerStats stats, String rejectedType) {}
+
+    public static CompilerDiagnostics compilerDiagnostics(DensityFunction function) {
         long handle = createArena();
         if (handle == 0L) throw new OutOfMemoryError("density compiler stats arena");
         try {
-            int root = new Compiler(handle, function, false, true).compile(function);
-            if (root < 0) return new CompilerStats(false, -1, root, 0, 0, 0, 0);
+            Compiler compiler = new Compiler(handle, function, false, true);
+            int root = compiler.compile(function);
+            if (root < 0) return new CompilerDiagnostics(new CompilerStats(false, -1, root, 0, 0, 0, 0), compiler.rejectedType);
             long[] values = nativeGetCompilerStats(handle, root);
             if (values == null || (values.length != 4 && values.length != 6)) throw new IllegalStateException("Invalid density compiler stats");
-            return new CompilerStats(true, (int) values[0], (int) values[1], values[2], values[3],
-                values.length == 6 ? values[4] : 0, values.length == 6 ? values[5] : 0);
+            return new CompilerDiagnostics(new CompilerStats(true, (int) values[0], (int) values[1], values[2], values[3],
+                values.length == 6 ? values[4] : 0, values.length == 6 ? values[5] : 0), null);
         } finally {
             destroyArena(handle);
             java.lang.ref.Reference.reachabilityFence(function);
@@ -2784,6 +2791,7 @@ public final class NativeDensityFunction {
         private final DensityFunction root;
         private final boolean directCell;
         private final boolean diagnosticsOnly;
+        private String rejectedType;
         private final Map<DensityFunction, Integer> refs = new IdentityHashMap<>();
         private final Map<ExpensiveLeafKey, Integer> expensiveLeafRefs = new HashMap<>();
         private final List<InterpolatorBinding> interpolators = new ArrayList<>();
@@ -2811,6 +2819,8 @@ public final class NativeDensityFunction {
             if (ref >= 0) {
                 refs.put(function, ref);
                 if (directCell) recordDirectCost(function);
+            } else if (diagnosticsOnly && rejectedType == null) {
+                rejectedType = function.getClass().getName();
             }
             return ref;
         }

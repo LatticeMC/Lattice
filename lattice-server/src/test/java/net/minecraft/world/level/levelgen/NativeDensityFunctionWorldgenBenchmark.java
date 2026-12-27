@@ -74,7 +74,7 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         System.out.printf("cpu=%s seed=%d warmup=%d samples=%d workItems=%s workers=%s profiling=%s%n",
             LatticeNative.cpuSummary(), config.seed, config.warmupRounds, config.sampleCount,
             Arrays.toString(config.workItems), Arrays.toString(config.workers), config.profiling);
-        printCompilerCoverage(config.seed);
+        printCompilerCoverage(config.seed, config.coverageOnly);
         if (config.coverageOnly) return;
         System.out.println("lifecycle cold=fresh worker+RandomState per sample; hot=reused worker+RandomState per mode.");
         System.out.println("Each work item owns its NoiseChunk and outputs; eligible grid programs/cache are reused sequentially within one worker and cleared per call; workers never share mutable native cache state.");
@@ -114,37 +114,65 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         }
     }
 
-    private static void printCompilerCoverage(final long seed) throws Exception {
-        final RandomState random = RandomState.create(registries, NoiseGeneratorSettings.OVERWORLD, seed);
-        final NoiseSettings noise = settings.noiseSettings();
-        final Shape shape = new Shape(noise.getCellWidth(), noise.getCellHeight(), 16 / noise.getCellWidth(),
-            noise.height() / noise.getCellHeight(), 0, 0, 0, 0);
-        final NoiseChunk chunk = newChunk(random, 0, shape);
-        final NoiseRouter router = random.router().mapAll(chunk::wrap);
-        System.out.println("compiler source=vanilla-overworld wrapped=NoiseChunk blender=empty; error: -1=java-arena, 0=none, 1=root, 2=unsupported, 3=operand, 4=program-too-large");
+    private static void printCompilerCoverage(long seed, boolean allPresets) throws Exception {
+        System.out.println("compiler wrapped=NoiseChunk blender=empty; error: -1=java-arena, 0=none, 1=root, 2=unsupported, 3=operand, 4=program-too-large");
+        for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.LARGE_BIOMES,
+                NoiseGeneratorSettings.AMPLIFIED, NoiseGeneratorSettings.NETHER, NoiseGeneratorSettings.END,
+                NoiseGeneratorSettings.CAVES, NoiseGeneratorSettings.FLOATING_ISLANDS)) {
+            var preset = registries.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
+            var random = RandomState.create(registries, key, seed);
+            NoiseSettings noise = preset.noiseSettings();
+            var chunk = new NoiseChunk(16 / noise.getCellWidth(), random, 0, 0, noise,
+                Beardifier.EMPTY, preset, fluidPicker(), Blender.empty());
+            NoiseRouter router = random.router().mapAll(chunk::wrap);
+            printRouterCoverage(key.identifier().getPath(), router);
+            if (!allPresets) return;
+            if (key == NoiseGeneratorSettings.OVERWORLD) measureCompiler(router.finalDensity());
+        }
+    }
+
+    private static void measureCompiler(DensityFunction root) {
+        long[] times = new long[31];
+        for (int i = -15; i < times.length; i++) {
+            long start = System.nanoTime();
+            for (int j = 0; j < 8; j++) {
+                if (!NativeDensityFunction.compilerStats(root).compiled()) throw new IllegalStateException("finalDensity rejected");
+            }
+            if (i >= 0) times[i] = (System.nanoTime() - start) / 8;
+        }
+        System.out.printf("COMPILER_COST preset=overworld root=finalDensity scope=build-compile-destroy p50Ns=%d p95Ns=%d%n",
+            percentile(times, 0.50), percentile(times, 0.95));
+    }
+
+    private static void printRouterCoverage(String preset, NoiseRouter router) throws Exception {
         int roots = 0;
         int compiled = 0;
+        int lowered = 0;
         long instructions = 0;
         long opaque = 0;
         long cseHits = 0;
         long deadInstructions = 0;
         for (final var component : NoiseRouter.class.getRecordComponents()) {
             final DensityFunction function = (DensityFunction) component.getAccessor().invoke(router);
-            final var stats = NativeDensityFunction.compilerStats(function);
+            var diagnostics = NativeDensityFunction.compilerDiagnostics(function);
+            var stats = diagnostics.stats();
             roots++;
             if (stats.compiled()) compiled++;
+            if (stats.compiled() && stats.opaqueOps() == 0) lowered++;
             instructions += stats.instructions();
             opaque += stats.opaqueOps();
             cseHits += stats.cseHits();
             deadInstructions += stats.deadInstructions();
-            System.out.printf("COMPILER root=%s arena-built=%s compiled=%s error=%d error-node=%d instructions=%d opaque=%d opaque-ratio=%.6f cse=%d dead=%d%n",
+            System.out.printf("COMPILER root=%s arena-built=%s compiled=%s error=%d error-node=%d instructions=%d opaque=%d opaque-ratio=%.6f cse=%d dead=%d preset=%s rejected-type=%s%n",
                 component.getName(), stats.arenaBuilt(), stats.compiled(), stats.error(), stats.errorNode(),
-                stats.instructions(), stats.opaqueOps(), stats.opaqueRatio(), stats.cseHits(), stats.deadInstructions());
+                stats.instructions(), stats.opaqueOps(), stats.opaqueRatio(), stats.cseHits(), stats.deadInstructions(), preset,
+                diagnostics.rejectedType() == null ? "none" : diagnostics.rejectedType());
         }
         final double coverage = roots == 0 ? 0.0 : (double) compiled / roots;
         final double opaqueRatio = instructions == 0 ? Double.NaN : (double) opaque / instructions;
-        System.out.printf("COMPILER_SUMMARY roots=%d compiled=%d compile-ratio=%.6f instructions=%d opaque=%d opaque-ratio=%.6f target-met=%s cse=%d dead=%d%n",
-            roots, compiled, coverage, instructions, opaque, opaqueRatio, coverage >= 0.9 && opaqueRatio <= 0.3, cseHits, deadInstructions);
+        System.out.printf("COMPILER_SUMMARY roots=%d compiled=%d compile-ratio=%.6f instructions=%d opaque=%d opaque-ratio=%.6f target-met=%s cse=%d dead=%d preset=%s fully-lowered=%d hybrid=%d rejected=%d%n",
+            roots, compiled, coverage, instructions, opaque, opaqueRatio, coverage >= 0.9 && opaqueRatio <= 0.3, cseHits, deadInstructions,
+            preset, lowered, compiled - lowered, roots - compiled);
     }
 
     private static void bootstrap() {
