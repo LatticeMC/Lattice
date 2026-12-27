@@ -43,6 +43,9 @@ struct Builder {
     std::vector<std::uint8_t> pure_values;
     using Expression = std::array<std::uint64_t, 9>;
     std::map<Expression, std::uint32_t> expressions;
+    std::vector<decltype(expressions)::iterator> branch_expressions;
+    std::vector<std::size_t> branch_slots;
+    bool in_branch = false;
 
     explicit Builder(const NodeArena& input, bool without_cache, CompileOptions settings) : arena(input), cacheless(without_cache), options(settings),
         slots(input.nodes.size(), std::numeric_limits<std::uint32_t>::max()),
@@ -100,6 +103,7 @@ struct Builder {
         bool is_pure = false;
         switch (node.kind) {
             case NodeKind::kConstant: case NodeKind::kYClampedGradient:
+            case NodeKind::kBlendAlpha: case NodeKind::kBlendOffset:
                 is_pure = true; break;
             case NodeKind::kAbs: case NodeKind::kSquare: case NodeKind::kCube:
             case NodeKind::kHalfNegative: case NodeKind::kQuarterNegative:
@@ -125,7 +129,7 @@ struct Builder {
                 inspect_spline(node.i0, ref); break;
             case NodeKind::kNoise: case NodeKind::kShiftA: case NodeKind::kShiftB: case NodeKind::kShift:
             case NodeKind::kInterpolatedNoise: case NodeKind::kEndIslands:
-            case NodeKind::kBeardifier: case NodeKind::kBlendAlpha: case NodeKind::kBlendOffset:
+            case NodeKind::kBeardifier:
                 break;
             default: fail(CompileError::kUnsupportedNode, ref); break;
         }
@@ -202,7 +206,10 @@ struct Builder {
         is_constant.push_back(copy.op == Op::kConstant);
         constant_values.push_back(copy.op == Op::kConstant ? copy.imm0 : 0.0);
         pure_values.push_back(reusable);
-        if (reusable) expressions.emplace(key, copy.dst);
+        if (reusable) {
+            const auto entry = expressions.emplace(key, copy.dst).first;
+            if (in_branch) branch_expressions.push_back(entry);
+        }
         return copy.dst;
     }
 
@@ -211,14 +218,28 @@ struct Builder {
         return compile_node(ref);
     }
 
-    // A conditionally executed definition cannot dominate code after the join.
-    std::uint32_t conditional_child(NodeRef ref) {
-        const auto before = slots;
-        const auto before_expressions = expressions;
-        const auto value = child(ref);
-        slots = before;
-        expressions = before_expressions;
+    // Keep the emitted code and discard lookup entries that cannot dominate the join.
+    template<class Emit>
+    std::uint32_t conditional(Emit compile_branch) {
+        const auto expression_start = branch_expressions.size();
+        const auto slot_start = branch_slots.size();
+        const bool was_in_branch = in_branch;
+        in_branch = true;
+        const auto value = compile_branch();
+        while (branch_slots.size() > slot_start) {
+            slots[branch_slots.back()] = std::numeric_limits<std::uint32_t>::max();
+            branch_slots.pop_back();
+        }
+        while (branch_expressions.size() > expression_start) {
+            expressions.erase(branch_expressions.back());
+            branch_expressions.pop_back();
+        }
+        in_branch = was_in_branch;
         return value;
+    }
+
+    std::uint32_t conditional_child(NodeRef ref) {
+        return conditional([&] { return child(ref); });
     }
 
     void write_result(Op op, std::uint32_t dst, std::uint32_t src, NodeRef ref = kNullRef) {
@@ -320,13 +341,8 @@ struct Builder {
                 instr.op = Op::kCacheProbe; instr.ref = ref;
                 const auto probe = result.program.code.size();
                 value = emit(instr);
-                std::uint32_t input;
-                if (node.a == kNullRef) {
-                    const auto before = expressions;
-                    Instr zero{}; input = emit(zero);
-                    expressions = before;
-                }
-                else input = conditional_child(node.a);
+                const auto input = node.a == kNullRef
+                    ? conditional([&] { return emit(Instr{}); }) : conditional_child(node.a);
                 if (result.error != CompileError::kNone) return 0;
                 write_result(Op::kCacheStore, value, input, ref);
                 result.program.code[probe].target = static_cast<std::uint32_t>(result.program.code.size());
@@ -349,7 +365,9 @@ struct Builder {
             case NodeKind::kBlendDensity:
                 value = child(node.a); break; // Current arena contract is NO_BLENDING.
             case NodeKind::kBlendAlpha: case NodeKind::kBlendOffset:
-                instr.op = Op::kOpaqueBlend; instr.ref = ref; value = emit(instr); break;
+                instr.op = Op::kConstant;
+                instr.imm0 = node.kind == NodeKind::kBlendAlpha ? 1.0 : 0.0;
+                value = emit(instr); break; // Same NO_BLENDING contract as BlendDensity.
             case NodeKind::kFindTopSurface:
                 instr.op = Op::kOpaqueFindTopSurface; instr.ref = ref; value = emit(instr); break;
             case NodeKind::kRangeChoice: {
@@ -381,7 +399,10 @@ struct Builder {
                 value = fail(CompileError::kUnsupportedNode, ref); break;
         }
         if (result.error != CompileError::kNone) return value;
-        if (pure[index]) slots[index] = value;
+        if (pure[index]) {
+            slots[index] = value;
+            if (in_branch) branch_slots.push_back(index);
+        }
         return value;
     }
 };

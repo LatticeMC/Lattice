@@ -441,7 +441,7 @@ TEST_CASE("density compiler: same-ref binary operations preserve signed zero and
     }
 }
 
-TEST_CASE("density compiler: all opaque families preserve seeded arithmetic parity") {
+TEST_CASE("density compiler: specialized nodes preserve seeded arithmetic parity") {
     namespace noise = lattice::world::gen::noise;
     noise::PerlinNoiseSampler perlin{};
     for (int i = 0; i < 256; ++i) perlin.permutation[i] = static_cast<std::uint8_t>(i * 23);
@@ -478,13 +478,30 @@ TEST_CASE("density compiler: all opaque families preserve seeded arithmetic pari
         }
         REQUIRE(dfc::install(arena, root));
         CHECK((arena.compiled_program->opaque_count() > 0) == (kind == NodeKind::kEndIslands
-            || kind == NodeKind::kBeardifier || kind == NodeKind::kBlendAlpha
-            || kind == NodeKind::kBlendOffset || kind == NodeKind::kSpline));
+            || kind == NodeKind::kBeardifier || kind == NodeKind::kSpline));
         for (int i = 0; i < 32; ++i) {
             const Context ctx{static_cast<double>(random() % 40), static_cast<double>(random() % 32) - 16,
                               -static_cast<double>(random() % 40)};
             CHECK(bits(evaluate(arena, root, ctx)) == bits(evaluate_node(arena, root, ctx)));
         }
+    }
+}
+
+TEST_CASE("density compiler: no-blending constants fold with exact bits") {
+    NodeArena arena;
+    Node alpha{}; alpha.kind = NodeKind::kBlendAlpha;
+    Node offset{}; offset.kind = NodeKind::kBlendOffset;
+    const auto alpha_ref = arena.push(alpha);
+    const auto offset_ref = arena.push(offset);
+    const auto root = binary(arena, NodeKind::kAdd, alpha_ref, offset_ref);
+    for (const auto& [ref, expected] : std::array<std::pair<NodeRef, double>, 3>{{
+            {alpha_ref, 1.0}, {offset_ref, 0.0}, {root, 1.0}}}) {
+        const auto compiled = dfc::compile(arena, ref);
+        REQUIRE(compiled);
+        REQUIRE(compiled.program.code.size() == 1);
+        CHECK(compiled.program.code.front().op == dfc::Op::kConstant);
+        CHECK(bits(compiled.program.code.front().imm0) == bits(expected));
+        CHECK(bits(dfc::evaluate(compiled.program, arena, Context{0, 0, 0})) == bits(expected));
     }
 }
 
@@ -731,6 +748,47 @@ TEST_CASE("density compiler: cache and branch joins never reuse skipped definiti
             check_once_cache(actual, expected);
         }
     }
+}
+
+TEST_CASE("density compiler: nested branch bindings expire at each join") {
+    NodeArena arena;
+    const auto y = gradient(arena);
+    const auto square = unary(arena, NodeKind::kSquare, y);
+    const auto cube = unary(arena, NodeKind::kCube, y);
+    const auto choice = [&](double lo, double hi, NodeRef yes, NodeRef no) {
+        Node n{}; n.kind = NodeKind::kRangeChoice;
+        n.a = y; n.b = yes; n.c = no; n.d0 = lo; n.d1 = hi;
+        return arena.push(n);
+    };
+    const auto inner = choice(0, 1, square, cube);
+    const auto outer = choice(-1, 1, binary(arena, NodeKind::kAdd, inner, cube), square);
+    const auto root = binary(arena, NodeKind::kAdd, outer, square);
+    const auto compiled = dfc::compile(arena, root);
+    REQUIRE(compiled);
+    for (double yy : {-3.0, -0.5, 0.5, 2.0}) {
+        const Context ctx{0, yy, 0};
+        std::vector<double> scratch(compiled.program.value_count, -12345);
+        CHECK(bits(dfc::evaluate(compiled.program, arena, ctx, scratch.data(), scratch.size()))
+            == bits(evaluate_node(arena, root, ctx)));
+    }
+}
+
+TEST_CASE("density compiler: an input-free cache cannot define a constant on a hit") {
+    NodeArena arena;
+    const auto cell = unary(arena, NodeKind::kCacheAllInCell, kNullRef);
+    const auto root = binary(arena, NodeKind::kAdd, cell, constant(arena, 0.0));
+    const auto compiled = dfc::compile(arena, root);
+    REQUIRE(compiled);
+    REQUIRE(compiled.program.cacheless);
+    CHECK(bits(dfc::evaluate(compiled.program, arena, Context{0, 0, 0})) == bits(0.0));
+    CacheState cache;
+    cache.resize_for(arena);
+    const std::array<double, 1> values{900};
+    cache.bind_cell_array(0, values.data(), values.size());
+    const Context ctx{0, 0, 0, &cache, 0, 0, 0, 0, 0, 1, 1};
+    std::vector<double> scratch(compiled.program.value_count, -12345);
+    REQUIRE(evaluate_node(arena, root, ctx) == 900);
+    CHECK(dfc::evaluate(compiled.program, arena, ctx, scratch.data(), scratch.size()) == 900);
 }
 
 TEST_CASE("density compiler: cacheless elimination folds while warm state remains authoritative") {
