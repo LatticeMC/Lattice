@@ -80,7 +80,8 @@ def run(args, profile):
         bot_inputs[str(path)] = common.manifest(path) if path.is_dir() else common.sha(path)
     settings = common.properties(snapshot / "server.properties")
     settings.update({"server-ip": "127.0.0.1", "server-port": str(args.port), "rcon.port": str(args.port + 1),
-                     "enable-rcon": "true", "rcon.password": secrets.token_hex(24), "online-mode": "false",
+                     "enable-rcon": "true", "rcon.ip": "127.0.0.1", "rcon.password": secrets.token_hex(24),
+                     "enable-query": "false", "enable-jmx-monitoring": "false", "online-mode": "false",
                      "level-name": "world", "level-seed": "8097351", "allow-flight": "true", "generate-structures": "true",
                      "level-type": "minecraft:normal", "gamemode": "creative", "difficulty": "normal", "max-players": "24"})
     for key in ("server-port", "rcon.port"):
