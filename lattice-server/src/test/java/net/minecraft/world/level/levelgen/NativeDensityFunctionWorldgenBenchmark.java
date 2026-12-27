@@ -4,6 +4,8 @@ import com.latticemc.lattice.nativelib.LatticeNative;
 import com.latticemc.lattice.nativelib.NativeClimateGrid;
 import com.latticemc.lattice.nativelib.NativeDensityFunction;
 import com.latticemc.lattice.nativelib.WorldgenProfiler;
+import com.sun.management.ThreadMXBean;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -208,16 +210,23 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         RandomState random = RandomState.create(registries, NoiseGeneratorSettings.OVERWORLD, config.seed);
         int items = config.workItems[0];
         long[] times = new long[config.sampleCount];
-        long[] elapsed = new long[1];
+        long[] bodyBytes = new long[times.length];
+        long[] fullBytes = new long[times.length];
+        ColumnMeasurement measurement = new ColumnMeasurement();
         double checksum = 0;
         for (int i = -config.warmupRounds; i < times.length; i++) {
-            elapsed[0] = 0;
+            measurement.nanos = measurement.bytes = 0;
             checksum = 0;
             NativeDensityFunction.resetStats();
+            long startBytes = measurement.allocated();
             for (int j = 0; j < items; j++) {
-                checksum += readColumns(newChunk(random, j, shape), shape, null, elapsed);
+                checksum += readColumns(newChunk(random, j, shape), shape, null, measurement);
             }
-            if (i >= 0) times[i] = elapsed[0] / items;
+            if (i >= 0) {
+                fullBytes[i] = (measurement.allocated() - startBytes) / items;
+                bodyBytes[i] = measurement.bytes / items;
+                times[i] = measurement.nanos / items;
+            }
             long expected = mode.nativeEnabled && expectColumnFfm() ? (long) items * shape.cellCountXZ * shape.cacheRoots : 0;
             if (nativeCounter("FFM_COLUMN") != expected || nativeCounter("FFM_COLUMN_FAILURES") != 0) {
                 throw new IllegalStateException("Column body dispatch " + NativeDensityFunction.columnDispatchStats());
@@ -225,6 +234,28 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         }
         System.out.printf("COLUMN_BODY mode=%s items=%d workers=1 p50Ns=%d p95Ns=%d checksum=%a %s%n", mode.label,
             items, percentile(times, 0.50), percentile(times, 0.95), checksum, NativeDensityFunction.columnDispatchStats());
+        System.out.printf("COLUMN_HEAP mode=%s items=%d workers=1 bodyBytesPerChunk=%d fullBytesPerChunk=%d statistic=p50%n",
+            mode.label, items, percentile(bodyBytes, 0.50), percentile(fullBytes, 0.50));
+    }
+
+    private static final class ColumnMeasurement {
+        private final ThreadMXBean bean;
+        private long nanos;
+        private long bytes;
+
+        ColumnMeasurement() {
+            if (!(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean mx) || !mx.isThreadAllocatedMemorySupported()) {
+                throw new IllegalStateException("Thread allocation counters unavailable");
+            }
+            if (!mx.isThreadAllocatedMemoryEnabled()) mx.setThreadAllocatedMemoryEnabled(true);
+            bean = mx;
+        }
+
+        long allocated() {
+            long value = bean.getCurrentThreadAllocatedBytes();
+            if (value < 0) throw new IllegalStateException("Thread allocation read failed");
+            return value;
+        }
     }
 
     private static void diagnoseColumnDispatch(long seed, Shape shape) throws Exception {
@@ -651,19 +682,20 @@ public final class NativeDensityFunctionWorldgenBenchmark {
         return readColumns(chunk, shape, snapshot, null);
     }
 
-    private static double readColumns(NoiseChunk chunk, Shape shape, double[] snapshot, long[] elapsed) {
+    private static double readColumns(NoiseChunk chunk, Shape shape, double[] snapshot, ColumnMeasurement measurement) {
         int offset = 0;
         double checksum = 0.0;
         chunk.initializeForFirstCellX();
         try {
             for (int x = 0; x < shape.cellCountXZ; x++) {
                 chunk.advanceCellX(x);
-                long start = elapsed == null ? 0 : System.nanoTime();
+                long startBytes = measurement == null ? 0 : measurement.allocated();
+                long start = measurement == null ? 0 : System.nanoTime();
                 for (int z = 0; z < shape.cellCountXZ; z++) {
                     for (int y = shape.cellCountY - 1; y >= 0; y--) {
                         chunk.selectCellYZ(y, z);
-                        for (NoiseChunk.CacheAllInCell cache : chunk.cellCaches) {
-                            double[] values = cache.lattice$values();
+                        for (int root = 0; root < chunk.cellCaches.size(); root++) {
+                            double[] values = chunk.cellCaches.get(root).lattice$values();
                             if (snapshot == null) {
                                 for (double value : values) checksum += value;
                             } else {
@@ -673,7 +705,10 @@ public final class NativeDensityFunctionWorldgenBenchmark {
                         }
                     }
                 }
-                if (elapsed != null) elapsed[0] += System.nanoTime() - start;
+                if (measurement != null) {
+                    measurement.nanos += System.nanoTime() - start;
+                    measurement.bytes += measurement.allocated() - startBytes;
+                }
                 chunk.swapSlices();
             }
         } finally {
