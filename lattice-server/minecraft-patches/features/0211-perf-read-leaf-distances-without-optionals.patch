@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Thu, 31 Dec 2026 21:20:09 +0800
+Subject: [PATCH] Read leaf distances without optional allocations
+
+diff --git a/net/minecraft/world/level/block/LeavesBlock.java b/net/minecraft/world/level/block/LeavesBlock.java
+--- a/net/minecraft/world/level/block/LeavesBlock.java
++++ b/net/minecraft/world/level/block/LeavesBlock.java
+@@ -32,6 +32,7 @@
+     public static final BooleanProperty PERSISTENT = BlockStateProperties.PERSISTENT;
+     public static final BooleanProperty WATERLOGGED = BlockStateProperties.WATERLOGGED;
+     protected final float leafParticleChance;
++    private static final Direction[] LATTICE_DIRECTIONS = Direction.values();
+     private static final int TICK_DELAY = 1;
+     private static boolean cutoutLeaves = true;
+ 
+@@ -120,7 +121,7 @@
+         int i = 7;
+         BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
+ 
+-        for (Direction direction : Direction.values()) {
++        for (Direction direction : LATTICE_DIRECTIONS) {
+             mutableBlockPos.setWithOffset(pos, direction);
+             i = Math.min(i, getDistanceAt(level.getBlockState(mutableBlockPos)) + 1);
+             if (i == 1) {
+@@ -132,15 +133,18 @@
+     }
+ 
+     private static int getDistanceAt(BlockState neighbor) {
+-        return getOptionalDistanceAt(neighbor).orElse(7);
++        int distance = lattice$distanceOrMissing(neighbor);
++        return distance < 0 ? DECAY_DISTANCE : distance;
++    }
++
++    // Tree propagation must distinguish an absent property from a leaf at distance seven.
++    public static int lattice$distanceOrMissing(BlockState state) {
++        return state.is(BlockTags.LOGS) ? 0 : state.getValueOrElse(DISTANCE, -1);
+     }
+ 
+     public static OptionalInt getOptionalDistanceAt(BlockState state) {
+-        if (state.is(BlockTags.LOGS)) {
+-            return OptionalInt.of(0);
+-        } else {
+-            return state.hasProperty(DISTANCE) ? OptionalInt.of(state.getValue(DISTANCE)) : OptionalInt.empty();
+-        }
++        int distance = lattice$distanceOrMissing(state);
++        return distance < 0 ? OptionalInt.empty() : OptionalInt.of(distance);
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/feature/TreeFeature.java b/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+--- a/net/minecraft/world/level/levelgen/feature/TreeFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+@@ -31,6 +31,7 @@
+ import net.minecraft.world.phys.shapes.DiscreteVoxelShape;
+ 
+ public class TreeFeature extends Feature<TreeConfiguration> {
++    private static final Direction[] LATTICE_DIRECTIONS = Direction.values();
+     @Block.UpdateFlags
+     private static final int BLOCK_UPDATE_FLAGS = 19;
+ 
+@@ -205,7 +206,7 @@
+ 
+                     discreteVoxelShape.fill(blockPos1.getX() - box.minX(), blockPos1.getY() - box.minY(), blockPos1.getZ() - box.minZ());
+ 
+-                    for (Direction direction : Direction.values()) {
++                    for (Direction direction : LATTICE_DIRECTIONS) {
+                         mutableBlockPos.setWithOffset(blockPos1, direction);
+                         if (box.isInside(mutableBlockPos)) {
+                             int i3 = mutableBlockPos.getX() - box.minX();
+@@ -213,9 +214,9 @@
+                             int i5 = mutableBlockPos.getZ() - box.minZ();
+                             if (!discreteVoxelShape.isFull(i3, i4, i5)) {
+                                 BlockState blockState1 = level.getBlockState(mutableBlockPos);
+-                                OptionalInt optionalDistanceAt = LeavesBlock.getOptionalDistanceAt(blockState1);
+-                                if (!optionalDistanceAt.isEmpty()) {
+-                                    int min = Math.min(optionalDistanceAt.getAsInt(), i2 + 1);
++                                int distance = LeavesBlock.lattice$distanceOrMissing(blockState1);
++                                if (distance >= 0) {
++                                    int min = Math.min(distance, i2 + 1);
+                                     if (min < 7) {
+                                         list.get(min).add(mutableBlockPos.immutable());
+                                         i2 = Math.min(i2, min);
