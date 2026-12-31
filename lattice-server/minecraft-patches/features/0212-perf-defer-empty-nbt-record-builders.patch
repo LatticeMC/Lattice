@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 01 Jan 2027 03:19:32 +0800
+Subject: [PATCH] Defer empty NBT record allocation until first use
+
+diff --git a/net/minecraft/nbt/NbtOps.java b/net/minecraft/nbt/NbtOps.java
+--- a/net/minecraft/nbt/NbtOps.java
++++ b/net/minecraft/nbt/NbtOps.java
+@@ -473,17 +473,24 @@
+     }
+ 
+     class NbtRecordBuilder extends AbstractStringBuilder<Tag, CompoundTag> {
++        // DFU resets the builder after each build, including one-shot encodes.
++        // Never publish this immutable placeholder as a mutable result.
++        private static final CompoundTag EMPTY_RECORD = new CompoundTag(Map.of());
++
+         protected NbtRecordBuilder() {
+             super(NbtOps.this);
+         }
+ 
+         @Override
+         protected CompoundTag initBuilder() {
+-            return new CompoundTag();
++            return EMPTY_RECORD;
+         }
+ 
+         @Override
+         protected CompoundTag append(String key, Tag value, CompoundTag tag) {
++            if (tag == EMPTY_RECORD) {
++                tag = new CompoundTag();
++            }
+             tag.put(key, value);
+             return tag;
+         }
+@@ -491,7 +498,7 @@
+         @Override
+         protected DataResult<Tag> build(CompoundTag compoundTag, Tag tag) {
+             if (tag == null || tag == EndTag.INSTANCE) {
+-                return DataResult.success(compoundTag);
++                return DataResult.success(compoundTag == EMPTY_RECORD ? new CompoundTag() : compoundTag);
+             } else if (!(tag instanceof CompoundTag compoundTag1)) {
+                 return DataResult.error(() -> "mergeToMap called with not a map: " + tag, tag);
+             } else {
