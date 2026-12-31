@@ -1,6 +1,15 @@
 import unittest
 
-from run_mixed_pilot import arrival_report
+from run_mixed_pilot import arrival_report, working_population
+
+
+class WorkingPopulationTest(unittest.TestCase):
+    def test_rejects_sleeping_villagers_even_when_phase_is_work(self):
+        census = dict(phase="work", ai="2000", entityTicking="2000", activityWork="0", sleeping="1999")
+        self.assertFalse(working_population(census))
+        self.assertFalse(working_population(dict(census, activityWork="1799", sleeping="0")))
+        self.assertTrue(working_population(dict(census, activityWork="1800", sleeping="0")))
+        self.assertFalse(working_population(dict(census, activityWork="1800", entityTicking="1999", sleeping="0")))
 
 
 def arrival(x, z, chunk_nanos, entity_nanos):

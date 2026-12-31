@@ -61,6 +61,11 @@ def arrival_report(bots, destinations):
                 nearbyEntityMs=distribution(entities))
 
 
+def working_population(census):
+    return (census.get("entityTicking") == "2000" and census.get("ai") == "2000"
+            and int(census.get("activityWork", "0")) >= 1800)
+
+
 def run(args, profile):
     directory = common.checked_new(args.output / profile)
     directory.mkdir()
@@ -121,7 +126,6 @@ def run(args, profile):
                 require("Lattice native library loaded" in log(), "Lattice native initialization failed")
             if profile == "mixed":
                 require("state=ready" in command("brainpoibench attach"), "POI fixture attach failed")
-                command("brainpoibench phase work")
                 command("equipmentworkload prepare 512")
                 wait_for(lambda: "prepared=true" in command("equipmentworkload status"), [server], 120, "equipment prepare")
                 # EntityStress centers its 16x16 chunk square on the world spawn chunk.
@@ -135,6 +139,9 @@ def run(args, profile):
                     require("Successfully filled" in reply, reply)
                 command("entitystress start 0 0 16 600 0 spread 0 false false 768")
                 wait_for(lambda: "phase=running" in command("entitystress status"), [server], 120, "livestock prepare")
+                # EntityStress pins midnight during setup. Restore work time afterwards.
+                phase = command("brainpoibench phase work")
+                require(phase.startswith("phase=work "), phase)
                 # Add a ticking hopper, comparator and lamp next to the equipment observers.
                 for placement in (
                     "fill 571 -60 515 576 -60 517 minecraft:stone",
@@ -191,8 +198,11 @@ def run(args, profile):
             if profile == "mixed":
                 for i in range(1, 17):
                     teleport(i, *common.bot_target(i))
-                result["poiBefore"] = common.POI.fields(command("brainpoibench census"))
-                require(result["poiBefore"].get("entityTicking") == "2000" and result["poiBefore"].get("ai") == "2000", "POI fixture population inactive")
+                def work_census():
+                    census = common.POI.fields(command("brainpoibench census"))
+                    return census if working_population(census) else None
+
+                result["poiBefore"] = wait_for(work_census, [server, bots], 60, "villagers entering work activity")
                 for x in (583, 584):
                     reply = command(f'minecraft:summon minecraft:cow {x} -60 524 {{Age:0,InLove:600,Tags:["MixedPilotParent"]}}')
                     require("Summoned" in reply, reply)
@@ -208,7 +218,7 @@ def run(args, profile):
                     result["windows"][mode].update(equipmentTicks=ticks, equipmentMutations=mutations)
                     require("running=false" in command("equipmentworkload stop"), "Failed to stop equipment workload")
                 result["poiAfter"] = common.POI.fields(command("brainpoibench census"))
-                require(result["poiAfter"].get("entityTicking") == "2000", "POI fixture population drifted")
+                require(working_population(result["poiAfter"]), "POI fixture left work activity")
                 result["livestock"] = common.POI.fields(command("entitystress census"))
                 require(result["livestock"].get("valid") == "true" and result["livestock"].get("live") == "768", "Livestock census failed")
                 result["hopper"] = command("minecraft:data get block 573 -60 516 Items")
