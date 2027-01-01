@@ -66,10 +66,10 @@ def working_population(census):
             and int(census.get("activityWork", "0")) >= 1800)
 
 
-def capture_livestock(command):
+def capture_livestock(command, expected_count=768):
     census = common.POI.fields(command("entitystress census"))
     diagnostics = {}
-    if census.get("valid") != "true" or census.get("live") != "768":
+    if census.get("valid") != "true" or census.get("live") != str(expected_count):
         # Keep positions before plugin shutdown removes its workload entities.
         # The central selector excludes the separate breeding pen at x=583.
         # Include a one-block inner border since selectors intersect entity boxes.
@@ -81,11 +81,15 @@ def capture_livestock(command):
 
 
 def run(args, profile):
+    entity_profile = profile in ("mixed", "generic")
+    generic = profile == "generic"
+    livestock_count = 3072 if generic else 768
+    equipment_count = 4096 if generic else 512
     directory = common.checked_new(args.output / profile)
     directory.mkdir()
     snapshot = args.snapshot.resolve(strict=True)
     for name in ("cache", "libraries", "config", "world", "world_nether", "world_the_end"):
-        if (snapshot / name).is_dir() and (profile == "mixed" or not name.startswith("world")):
+        if (snapshot / name).is_dir() and (entity_profile or not name.startswith("world")):
             shutil.copytree(snapshot / name, directory / name)
     for name in ("eula.txt", "bukkit.yml", "purpur.yml", "spigot.yml", "lattice.yml"):
         shutil.copy2(snapshot / name, directory / name)
@@ -138,9 +142,18 @@ def run(args, profile):
             result["version"] = next(line for line in log().splitlines() if "This server is running" in line)
             if args.native:
                 require("Lattice native library loaded" in log(), "Lattice native initialization failed")
-            if profile == "mixed":
-                require("state=ready" in command("brainpoibench attach"), "POI fixture attach failed")
-                command("equipmentworkload prepare 512")
+            if entity_profile:
+                attached = command("brainpoibench attach")
+                require("state=ready" in attached, "POI fixture attach failed")
+                if generic:
+                    result["poiAttached"] = common.POI.fields(attached)
+                    require(all(result["poiAttached"].get(key) == value for key, value in
+                                (("spawned", "2000"), ("live", "2000"), ("tickets", "676"))),
+                            "Generic fixture did not load the complete saved villager footprint")
+                    result["villagerKill"] = command("minecraft:kill @e[type=minecraft:villager]")
+                    require("Killed" in result["villagerKill"], "Failed to remove generic fixture villagers")
+                    result["villagerChecks"] = {}
+                command(f"equipmentworkload prepare {equipment_count}")
                 wait_for(lambda: "prepared=true" in command("equipmentworkload status"), [server], 120, "equipment prepare")
                 # EntityStress centers its 16x16 chunk square on the world spawn chunk.
                 spawn = command("minecraft:setworldspawn 0 -60 0")
@@ -151,7 +164,7 @@ def run(args, profile):
                                "-128 -60 -129 127 -56 -129", "-128 -60 128 127 -56 128"):
                     reply = command(f"minecraft:fill {bounds} minecraft:barrier")
                     require("Successfully filled" in reply, reply)
-                command("entitystress start 0 0 16 600 0 spread 0 false false 768")
+                command(f"entitystress start 0 0 16 600 0 spread 0 false false {livestock_count}")
                 wait_for(lambda: "phase=running" in command("entitystress status"), [server], 120, "livestock prepare")
                 # EntityStress pins midnight during setup. Restore work time afterwards.
                 phase = command("brainpoibench phase work")
@@ -173,8 +186,8 @@ def run(args, profile):
                 ):
                     reply = command("minecraft:" + placement)
                     require("Changed" in reply or "Successfully filled" in reply or "No blocks were filled" in reply, reply)
-            bot_count = 16 if profile == "mixed" else 8
-            prefix = "CompareBot" if profile == "mixed" else "ExploreBot"
+            bot_count = 16 if entity_profile else 8
+            prefix = "CompareBot" if entity_profile else "ExploreBot"
             args_file = directory / "bots.args"
             bot_flags = ["-Xms128m", "-Xmx512m", "-cp", '"' + bot_cp.replace("\\", "/") + '"',
                          "org.purpurmc.testplugin.activationbench.ActivationBenchBotRunner", "--host", "127.0.0.1",
@@ -209,35 +222,54 @@ def run(args, profile):
                 result["windows"][label] = window
                 print(profile, label, f"mean={window['mean']:.3f} p99={window['p99']:.3f}", flush=True)
 
-            if profile == "mixed":
+            if entity_profile:
                 for i in range(1, 17):
                     teleport(i, *common.bot_target(i))
                 def work_census():
                     census = common.POI.fields(command("brainpoibench census"))
                     return census if working_population(census) else None
 
-                result["poiBefore"] = wait_for(work_census, [server, bots], 60, "villagers entering work activity")
-                result["livestockBefore"], result["livestockDiagnosticsBefore"] = capture_livestock(command)
-                require(result["livestockBefore"].get("valid") == "true" and result["livestockBefore"].get("live") == "768",
+                def verify_no_villagers(label):
+                    reply = command("minecraft:execute unless entity @e[type=minecraft:villager]")
+                    result["villagerChecks"][label] = reply
+                    require("passed" in reply.lower(), "Generic fixture contains villagers: " + reply)
+
+                if not generic:
+                    result["poiBefore"] = wait_for(work_census, [server, bots], 60, "villagers entering work activity")
+                result["livestockBefore"], result["livestockDiagnosticsBefore"] = capture_livestock(command, livestock_count)
+                require(result["livestockBefore"].get("valid") == "true" and result["livestockBefore"].get("live") == str(livestock_count),
                         "Initial livestock census failed")
                 for x in (583, 584):
                     reply = command(f'minecraft:summon minecraft:cow {x} -60 524 {{Age:0,InLove:600,Tags:["MixedPilotParent"]}}')
                     require("Summoned" in reply, reply)
                 for mode in ("stable", "churn"):
+                    if generic:
+                        verify_no_villagers(mode + "Before")
                     reply = command("equipmentworkload start " + mode)
                     require("started" in reply, reply)
-                    before = common.verify_equipment(command("equipmentworkload status"), mode=mode)
+                    before = common.verify_equipment(command("equipmentworkload status"), count=equipment_count, mode=mode)
                     measure(mode)
-                    after = common.verify_equipment(command("equipmentworkload status"), mode=mode)
+                    after = common.verify_equipment(command("equipmentworkload status"), count=equipment_count, mode=mode)
                     ticks = int(after["workTicks"]) - int(before["workTicks"])
                     mutations = int(after["mutations"]) - int(before["mutations"])
-                    require(ticks >= args.ticks and mutations == (ticks * 32 if mode == "churn" else 0), "Equipment workload incomplete")
+                    require(ticks >= args.ticks and mutations == (ticks * (equipment_count // 16) if mode == "churn" else 0), "Equipment workload incomplete")
                     result["windows"][mode].update(equipmentTicks=ticks, equipmentMutations=mutations)
+                    if generic:
+                        result["windows"][mode].update(equipmentBefore=before, equipmentAfter=after)
+                        world_ticks = int(after["worldGameTime"]) - int(before["worldGameTime"])
+                        require(world_ticks >= args.ticks and all(
+                            int(after[key]) - int(before[key]) == world_ticks * scale
+                            for key, scale in (("entityTickAgeDeltaMin", 1), ("entityTickAgeDeltaMax", 1),
+                                               ("entityTickAgeDeltaSum", equipment_count))),
+                            "Generic equipment entities did not tick for the complete window")
                     require("running=false" in command("equipmentworkload stop"), "Failed to stop equipment workload")
-                result["poiAfter"] = common.POI.fields(command("brainpoibench census"))
-                require(working_population(result["poiAfter"]), "POI fixture left work activity")
-                result["livestock"], result["livestockDiagnostics"] = capture_livestock(command)
-                require(result["livestock"].get("valid") == "true" and result["livestock"].get("live") == "768", "Livestock census failed")
+                    if generic:
+                        verify_no_villagers(mode + "After")
+                if not generic:
+                    result["poiAfter"] = common.POI.fields(command("brainpoibench census"))
+                    require(working_population(result["poiAfter"]), "POI fixture left work activity")
+                result["livestock"], result["livestockDiagnostics"] = capture_livestock(command, livestock_count)
+                require(result["livestock"].get("valid") == "true" and result["livestock"].get("live") == str(livestock_count), "Livestock census failed")
                 result["hopper"] = command("minecraft:data get block 573 -60 516 Items")
                 require("iron_ingot" in result["hopper"], "Hopper did not move items into target chest")
                 result["comparator"] = command("minecraft:execute if block 574 -60 516 minecraft:comparator[powered=true]")
@@ -316,7 +348,7 @@ def main():
     parser.add_argument("--port", type=int, default=25740)
     parser.add_argument("--ticks", type=int, default=400)
     parser.add_argument("--settle", type=int, default=100)
-    parser.add_argument("--profiles", nargs="+", choices=("mixed", "worldgen"), default=("mixed", "worldgen"))
+    parser.add_argument("--profiles", nargs="+", choices=("mixed", "generic", "worldgen"), default=("mixed", "worldgen"))
     args = parser.parse_args()
     if not (1024 <= args.port < 65535 and args.ticks >= 240 and args.settle >= 20 and len(set(args.profiles)) == len(args.profiles)):
         parser.error("Require valid loopback ports, distinct profiles, at least 240 measured and 20 settling ticks")
