@@ -1,6 +1,58 @@
 import unittest
 
-from run_mixed_pilot import arrival_report, working_population
+from run_mixed_pilot import arrival_report, capture_livestock, working_population
+
+
+class LivestockCaptureTest(unittest.TestCase):
+    def test_valid_population_only_reads_census(self):
+        calls = []
+
+        def command(value):
+            calls.append(value)
+            return "entitystress census valid=true live=768 entityChunksTarget=768"
+
+        census, diagnostics = capture_livestock(command)
+        self.assertEqual("768", census["live"])
+        self.assertEqual({}, diagnostics)
+        self.assertEqual(["entitystress census"], calls)
+
+    def test_invalid_or_incomplete_population_captures_positions_without_hiding_failure(self):
+        for reply in ("valid=false live=768 entityChunksTarget=767", "valid=true live=767", "failure=no_prepared_batch"):
+            calls = []
+
+            def command(value):
+                calls.append(value)
+                return reply if value == "entitystress census" else "positions for " + value
+
+            census, diagnostics = capture_livestock(command)
+            self.assertFalse(census.get("valid") == "true" and census.get("live") == "768")
+            self.assertEqual(["cow", "sheep", "pig", "chicken"], list(diagnostics))
+            self.assertEqual(5, len(calls))
+            for kind, value in diagnostics.items():
+                self.assertIn("type=minecraft:" + kind, value)
+                self.assertIn("unless entity @s[x=-127,y=-64,z=-127,dx=253,dy=383,dz=253]", value)
+                self.assertTrue(value.endswith("run data get entity @s Pos"))
+
+    def test_inset_selector_retains_bounding_boxes_whose_centers_just_cross_the_boundary(self):
+        # Entity selectors intersect AABBs. Census instead checks the center's chunk.
+        def intersects_inner(x, z, half_width):
+            return (x + half_width > -127 and x - half_width < 127
+                    and z + half_width > -127 and z - half_width < 127)
+
+        for half_width in (0.2, 0.45):
+            for x, z in ((128, 0), (128.1, 0), (-128.1, 0), (0, 128.1),
+                         (0, -128.1), (128.1, -128.1)):
+                self.assertFalse(intersects_inner(x, z, half_width))
+            self.assertTrue(intersects_inner(0, 0, half_width))
+
+    def test_diagnostic_command_errors_are_not_suppressed(self):
+        def command(value):
+            if value == "entitystress census":
+                return "valid=false live=768"
+            raise RuntimeError("RCON unavailable")
+
+        with self.assertRaisesRegex(RuntimeError, "RCON unavailable"):
+            capture_livestock(command)
 
 
 class WorkingPopulationTest(unittest.TestCase):

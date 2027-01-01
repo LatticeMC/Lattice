@@ -484,11 +484,16 @@ final class EntityStressCommand extends Command {
 
     private Location locationInChunk(final int cx, final int cz) {
         final java.util.random.RandomGenerator random = this.seededRandom == null ? ThreadLocalRandom.current() : this.seededRandom;
-        final double x = (cx << 4) + random.nextDouble() * 16.0D;
-        final double z = (cz << 4) + random.nextDouble() * 16.0D;
+        final double x = coordinateInChunk(cx, random.nextDouble());
+        final double z = coordinateInChunk(cz, random.nextDouble());
         final Location location = new Location(this.world, x, 0.0D, z);
         location.setY(this.world.getHighestBlockYAt(location) + 1);
         return location;
+    }
+
+    static double coordinateInChunk(final int chunk, final double fraction) {
+        // Keep the whole fixture mob inside its chunk, including at outer walls.
+        return (chunk << 4) + 0.5D + fraction * 15.0D;
     }
 
     private void pinGameRules() {

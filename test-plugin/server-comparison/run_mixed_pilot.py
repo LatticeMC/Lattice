@@ -66,6 +66,20 @@ def working_population(census):
             and int(census.get("activityWork", "0")) >= 1800)
 
 
+def capture_livestock(command):
+    census = common.POI.fields(command("entitystress census"))
+    diagnostics = {}
+    if census.get("valid") != "true" or census.get("live") != "768":
+        # Keep positions before plugin shutdown removes its workload entities.
+        # The central selector excludes the separate breeding pen at x=583.
+        # Include a one-block inner border since selectors intersect entity boxes.
+        for kind in ("cow", "sheep", "pig", "chicken"):
+            diagnostics[kind] = command(
+                f"minecraft:execute as @e[type=minecraft:{kind},x=-384,y=-64,z=-384,dx=767,dy=383,dz=767] "
+                "unless entity @s[x=-127,y=-64,z=-127,dx=253,dy=383,dz=253] run data get entity @s Pos")
+    return census, diagnostics
+
+
 def run(args, profile):
     directory = common.checked_new(args.output / profile)
     directory.mkdir()
@@ -203,6 +217,9 @@ def run(args, profile):
                     return census if working_population(census) else None
 
                 result["poiBefore"] = wait_for(work_census, [server, bots], 60, "villagers entering work activity")
+                result["livestockBefore"], result["livestockDiagnosticsBefore"] = capture_livestock(command)
+                require(result["livestockBefore"].get("valid") == "true" and result["livestockBefore"].get("live") == "768",
+                        "Initial livestock census failed")
                 for x in (583, 584):
                     reply = command(f'minecraft:summon minecraft:cow {x} -60 524 {{Age:0,InLove:600,Tags:["MixedPilotParent"]}}')
                     require("Summoned" in reply, reply)
@@ -219,7 +236,7 @@ def run(args, profile):
                     require("running=false" in command("equipmentworkload stop"), "Failed to stop equipment workload")
                 result["poiAfter"] = common.POI.fields(command("brainpoibench census"))
                 require(working_population(result["poiAfter"]), "POI fixture left work activity")
-                result["livestock"] = common.POI.fields(command("entitystress census"))
+                result["livestock"], result["livestockDiagnostics"] = capture_livestock(command)
                 require(result["livestock"].get("valid") == "true" and result["livestock"].get("live") == "768", "Livestock census failed")
                 result["hopper"] = command("minecraft:data get block 573 -60 516 Items")
                 require("iron_ingot" in result["hopper"], "Hopper did not move items into target chest")
