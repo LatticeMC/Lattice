@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 01 Jan 2027 16:00:00 +0800
+Subject: [PATCH] Reuse successful NBT record builder state
+
+diff --git a/net/minecraft/nbt/NbtOps.java b/net/minecraft/nbt/NbtOps.java
+--- a/net/minecraft/nbt/NbtOps.java
++++ b/net/minecraft/nbt/NbtOps.java
+@@ -3,6 +3,7 @@
+ import com.mojang.datafixers.util.Pair;
+ import com.mojang.serialization.DataResult;
+ import com.mojang.serialization.DynamicOps;
++import com.mojang.serialization.Lifecycle;
+ import com.mojang.serialization.MapLike;
+ import com.mojang.serialization.RecordBuilder;
+ import com.mojang.serialization.RecordBuilder.AbstractStringBuilder;
+@@ -481,6 +482,32 @@
+             super(NbtOps.this);
+         }
+ 
++        // Lattice - keep the existing DFU error paths and append ordering.
++        @Override
++        public RecordBuilder<Tag> add(String key, Tag value) {
++            if (this.builder instanceof DataResult.Success<CompoundTag> success) {
++                CompoundTag current = success.value();
++                CompoundTag next = this.append(key, value, current);
++                this.builder = next == current ? success : DataResult.success(next, success.lifecycle());
++                return this;
++            }
++            return super.add(key, value);
++        }
++
++        @Override
++        public RecordBuilder<Tag> add(String key, DataResult<Tag> value) {
++            if (this.builder instanceof DataResult.Success<CompoundTag> success && success.value() != null
++                && value instanceof DataResult.Success<Tag> valueSuccess && valueSuccess.value() != null) {
++                CompoundTag current = success.value();
++                CompoundTag next = this.append(key, valueSuccess.value(), current);
++                Lifecycle lifecycle = Lifecycle.stable().add(success.lifecycle()).add(valueSuccess.lifecycle());
++                this.builder = next == current && lifecycle == success.lifecycle()
++                    ? success : DataResult.success(next, lifecycle);
++                return this;
++            }
++            return super.add(key, value);
++        }
++
+         @Override
+         protected CompoundTag initBuilder() {
+             return EMPTY_RECORD;
