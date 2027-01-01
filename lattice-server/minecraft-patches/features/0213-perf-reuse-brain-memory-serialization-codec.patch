@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 01 Jan 2027 12:40:00 +0800
+Subject: [PATCH] Reuse the Brain memory serialization codec wrappers
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -944,6 +944,11 @@
+         private final MemoryModuleType<U> type;
+         private final Optional<? extends ExpirableValue<U>> value;
+ 
++        // Lattice - build the immutable wrapper graph only when a value is encoded.
++        private static final class MemoryTypeCodecHolder {
++            private static final Codec<MemoryModuleType<?>> CODEC = BuiltInRegistries.MEMORY_MODULE_TYPE.byNameCodec();
++        }
++
+         static <U> Brain.MemoryValue<U> createUnchecked(MemoryModuleType<U> memoryType, Optional<? extends ExpirableValue<?>> memory) {
+             return new Brain.MemoryValue<>(memoryType, (Optional<? extends ExpirableValue<U>>)memory);
+         }
+@@ -964,7 +969,7 @@
+                     codec -> this.value
+                         .ifPresent(
+                             expirableValue -> builder.add(
+-                                BuiltInRegistries.MEMORY_MODULE_TYPE.byNameCodec().encodeStart(ops, this.type),
++                                MemoryTypeCodecHolder.CODEC.encodeStart(ops, this.type),
+                                 codec.encodeStart(ops, (ExpirableValue<U>)expirableValue)
+                             )
+                         )
