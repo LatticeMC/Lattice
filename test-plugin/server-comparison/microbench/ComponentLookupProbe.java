@@ -26,6 +26,7 @@ import net.minecraft.world.item.enchantment.ItemEnchantments;
 public final class ComponentLookupProbe {
     private static final int BATCH_SIZE = 1024;
     private static final long ACCESS_SEED = 0x4c415454494345L;
+    private static final boolean KEY_GATED = Boolean.getBoolean("lattice.micro.component.key-gate");
     private static final Field KEY = field("key");
     private static final Field CAPACITY = field("n");
     private static DataComponentType<?>[] fallbackKeys;
@@ -98,7 +99,7 @@ public final class ComponentLookupProbe {
             } else {
                 Map<DataComponentType<?>, Object> source = entries;
                 baseline = new Reference2ObjectOpenHashMap<>(source);
-                candidate = new BucketMap<>(source, DataComponents.ENCHANTMENTS, DataComponents.MAX_STACK_SIZE);
+                candidate = hotMap(source, DataComponents.ENCHANTMENTS, DataComponents.MAX_STACK_SIZE);
             }
             checkEquivalent(baseline, candidate);
             for (var entry : items.get(i).components()) {
@@ -107,6 +108,11 @@ public final class ComponentLookupProbe {
             selected[i] = variant.equals("baseline") ? baseline : candidate;
         }
         return selected;
+    }
+
+    private static <K, V> Reference2ObjectOpenHashMap<K, V> hotMap(
+            Map<? extends K, ? extends V> source, K first, K second) {
+        return KEY_GATED ? new KeyGateMap<>(source, first) : new BucketMap<>(source, first, second);
     }
 
     private static long enchantments(Reference2ObjectMap<DataComponentType<?>, Object>[] maps, AccessSchedule access) {
@@ -195,7 +201,7 @@ public final class ComponentLookupProbe {
         }
         sizes.append('}');
         MicroProbeSupport.layout("{\"probe\":\"component-lookup\",\"variant\":\"" + variant
-            + "\",\"scenario\":\"" + scenario + "\",\"itemCount\":" + items.size()
+            + "\",\"scenario\":\"" + scenario + "\",\"strategy\":\"" + (KEY_GATED ? "single-key-gated" : "two-buckets") + "\",\"itemCount\":" + items.size()
             + ",\"openMaps\":" + openMaps + ",\"arrayMaps\":" + (maps.length - openMaps)
             + ",\"totalCapacity\":" + capacity + ",\"loadFactor\":0.75,\"sizeHistogram\":" + sizes
             + ",\"enchantmentsPresent\":" + enchantmentPresent + ",\"maxStackPresent\":" + maxStackPresent
@@ -251,17 +257,17 @@ public final class ComponentLookupProbe {
         Object nullValueKey = new Object();
         entries.put(nullValueKey, null);
         Reference2ObjectOpenHashMap<Object, Object> baseline = new Reference2ObjectOpenHashMap<>(entries);
-        BucketMap<Object, Object> candidate = new BucketMap<>(entries, collision[2], collision[3]);
+        Reference2ObjectOpenHashMap<Object, Object> candidate = hotMap(entries, collision[2], collision[3]);
         Object defaultValue = new Object();
         baseline.defaultReturnValue(defaultValue);
         candidate.defaultReturnValue(defaultValue);
         checkEquivalent(baseline, candidate);
         Object absent = new Object();
         if (candidate.get(absent) != defaultValue || candidate.get(nullValueKey) != null) throw new AssertionError("Default return semantics");
-        BucketMap<Object, Object> missingFirst = new BucketMap<>(entries, absent, collision[3]);
+        Reference2ObjectOpenHashMap<Object, Object> missingFirst = hotMap(entries, absent, collision[3]);
         missingFirst.defaultReturnValue(defaultValue);
         checkEquivalent(baseline, missingFirst);
-        BucketMap<Object, Object> missingBoth = new BucketMap<>(entries, null, absent);
+        Reference2ObjectOpenHashMap<Object, Object> missingBoth = hotMap(entries, null, absent);
         missingBoth.defaultReturnValue(defaultValue);
         checkEquivalent(baseline, missingBoth);
         if (missingBoth.get(absent) != defaultValue) throw new AssertionError("Missing cached slots");
@@ -311,6 +317,36 @@ public final class ComponentLookupProbe {
             for (int i = 0; i < leftKeys.length; i++) {
                 if (leftKeys[i] != rightKeys[i]) throw new AssertionError("Bucket layout differs");
             }
+        }
+    }
+
+    /** 非目标键仅执行身份门控。命中后仍核验当前数组，避免缓存值或数组失效。 */
+    private static final class KeyGateMap<K, V> extends Reference2ObjectOpenHashMap<K, V> {
+        private final K cachedKey;
+        private final int cachedIndex;
+
+        KeyGateMap(Map<? extends K, ? extends V> source, K cachedKey) {
+            super(source);
+            this.cachedKey = cachedKey;
+            int found = -1;
+            if (cachedKey != null) {
+                for (int i = 0; i < key.length; i++) {
+                    if (key[i] == cachedKey) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+            this.cachedIndex = found;
+        }
+
+        @Override
+        public V get(Object query) {
+            if (query == cachedKey) {
+                int index = cachedIndex;
+                if (index >= 0 && index < key.length && key[index] == query) return value[index];
+            }
+            return super.get(query);
         }
     }
 

@@ -13,10 +13,19 @@ import java.util.Random;
  * Direct Java/JNI/FFM sampler comparison, including caller packing and selected-target consumption.
  *
  * <p>Arguments: families widths obstacles input buffers. Families accept comma-separated
- * approach,flee,home,water or all; widths accept 5,8,32,128,157,158,170,171,256 or all; obstacles
+ * approach,flee,home,water or all; widths accept 5,8,32,128,154,155,157,158,170,171,256 or all; obstacles
  * accept 0,8,64 or all. Input is reuse,deform,both; buffers is fresh,reused,both.
  * Defaults: approach 128 8 both fresh. Water always uses zero obstacles.
  * At most 24 shapes may be selected per process; split larger matrices into separate runs.</p>
+ *
+ * <p>Widths 154/155 straddle the 4KiB FFM buffer with eight obstacles (4080/4104 bytes).
+ * Five initial warmup rounds precede independent backend CPU calibration, followed by five
+ * further warmup rounds and nine measured rounds. Each calibration candidate must pass three
+ * consecutive checksum-verified windows at the same iteration count, each with at least 300ms
+ * thread CPU time. Otherwise the count grows from the minimum CPU time across those windows,
+ * capped at 20,000,000 iterations and eight candidates. Every window must finish within 5s wall
+ * time; every measured round must reach 100ms CPU time or the run fails without resampling.
+ * Individual calibration and measured window timings go to stderr.</p>
  *
  * <p>Compile with Java 21; execution requires Java 25, the Java 25 implementation on the
  * classpath, the real native library, and --enable-native-access=ALL-UNNAMED.
@@ -26,15 +35,16 @@ import java.util.Random;
 public final class EntityTargetSamplerBenchmark {
     private static final ThreadMXBean COUNTERS = counters();
     private static final Backend[] BACKENDS = Backend.values();
-    private static final int[] WIDTHS = {5, 8, 32, 128, 157, 158, 170, 171, 256};
+    private static final int[] WIDTHS = {5, 8, 32, 128, 154, 155, 157, 158, 170, 171, 256};
     private static final int[] OBSTACLES = {0, 8, 64};
     private static final int WARMUP_ROUNDS = 5;
     private static final int MEASURE_ROUNDS = 9;
+    private static final int CALIBRATION_WINDOWS = 3;
     private static final int PARITY_SAMPLES = 64;
     private static final int MAX_SHAPES = 24;
     private static final int MAX_ITERATIONS = 20_000_000;
     private static final long MIN_SAMPLE_CPU_NS = 100_000_000L;
-    private static final long TARGET_SAMPLE_CPU_NS = 200_000_000L;
+    private static final long TARGET_SAMPLE_CPU_NS = 300_000_000L;
     private static final long MAX_SAMPLE_WALL_NS = 5_000_000_000L;
     private static volatile long checksum;
 
@@ -137,10 +147,11 @@ public final class EntityTargetSamplerBenchmark {
         }
     }
 
-    private static long verify(Probe probe) {
+    private static long verify(Probe probe, long[] queryHashes) {
         long parityChecksum = 0;
         for (int sample = 0; sample < PARITY_SAMPLES; ++sample) {
             final long expected = probe.run(Backend.JAVA, sample);
+            queryHashes[sample] = expected;
             final int index = probe.index;
             final long score = probe.scoreBits;
             parityChecksum = parityChecksum * 31 + expected;
@@ -156,29 +167,51 @@ public final class EntityTargetSamplerBenchmark {
     }
 
     private static void measure(Probe probe, boolean reverse) {
-        final long parityChecksum = verify(probe);
-        final int iterations = calibrate(probe, reverse);
+        final long[] queryHashes = new long[PARITY_SAMPLES];
+        final long parityChecksum = verify(probe, queryHashes);
+        final int seed = Math.max(1_000, 50_000 / probe.width);
+        final long seedChecksum = expectedChecksum(queryHashes, seed);
+        for (int round = 0; round < WARMUP_ROUNDS; ++round) {
+            for (int slot = 0; slot < BACKENDS.length; ++slot) {
+                final Backend backend = ordered(round, slot, reverse);
+                final Sample result = sample(probe, backend, seed);
+                requireChecksum(probe, backend, result, seedChecksum);
+                checksum += result.consumed;
+            }
+        }
+        final int[] iterations = new int[BACKENDS.length];
+        final long[] expectedChecksums = new long[BACKENDS.length];
+        for (int slot = 0; slot < BACKENDS.length; ++slot) {
+            final Backend backend = ordered(0, slot, reverse);
+            final int i = backend.ordinal();
+            iterations[i] = calibrate(probe, backend, seed, queryHashes);
+            expectedChecksums[i] = expectedChecksum(queryHashes, iterations[i]);
+        }
         final double[][] wall = new double[BACKENDS.length][MEASURE_ROUNDS];
         final double[][] cpu = new double[BACKENDS.length][MEASURE_ROUNDS];
         final double[][] bytes = new double[BACKENDS.length][MEASURE_ROUNDS];
         final long[] sums = new long[BACKENDS.length];
         for (int round = -WARMUP_ROUNDS; round < MEASURE_ROUNDS; ++round) {
-            long expected = 0;
             for (int slot = 0; slot < BACKENDS.length; ++slot) {
                 final Backend backend = ordered(round + WARMUP_ROUNDS, slot, reverse);
-                final Sample result = sample(probe, backend, iterations);
-                if (slot == 0) expected = result.consumed;
-                else if (result.consumed != expected) throw new AssertionError(probe.label() + " timed checksum " + backend);
+                final int i = backend.ordinal();
+                final int count = iterations[i];
+                final Sample result = sample(probe, backend, count);
+                requireChecksum(probe, backend, result, expectedChecksums[i]);
                 checksum += result.consumed;
-                sums[backend.ordinal()] = result.consumed;
+                sums[i] = result.consumed;
                 if (round >= 0) {
+                    System.err.printf(Locale.ROOT,
+                        "sample %s backend=%s round=%d iterations=%d cpu-ns=%d wall-ns=%d bytes=%d checksum=%d%n",
+                        probe.label(), backend, round + 1, count, result.cpuNanos, result.nanos,
+                        result.bytes, result.consumed);
                     if (result.cpuNanos < MIN_SAMPLE_CPU_NS) {
                         throw new IllegalStateException(probe.label() + " " + backend + " CPU sample too short: "
-                            + result.cpuNanos + "ns; no result accepted (iterations=" + iterations + ")");
+                            + result.cpuNanos + "ns; no result accepted (iterations=" + count + ")");
                     }
-                    wall[backend.ordinal()][round] = (double) result.nanos / iterations;
-                    cpu[backend.ordinal()][round] = (double) result.cpuNanos / iterations;
-                    bytes[backend.ordinal()][round] = (double) result.bytes / iterations;
+                    wall[i][round] = (double) result.nanos / count;
+                    cpu[i][round] = (double) result.cpuNanos / count;
+                    bytes[i][round] = (double) result.bytes / count;
                 }
             }
         }
@@ -189,41 +222,55 @@ public final class EntityTargetSamplerBenchmark {
             Arrays.sort(bytes[i]);
             final int p90 = (int) Math.ceil(MEASURE_ROUNDS * 0.9) - 1;
             System.out.printf(Locale.ROOT, "%s,%d,%d,%s,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%d%n",
-                probe.family, probe.width, probe.obstacleCount, probe.input, probe.buffers, backend, iterations,
+                probe.family, probe.width, probe.obstacleCount, probe.input, probe.buffers, backend, iterations[i],
                 wall[i][MEASURE_ROUNDS / 2], wall[i][p90], cpu[i][MEASURE_ROUNDS / 2], cpu[i][p90],
                 bytes[i][MEASURE_ROUNDS / 2], sums[i], parityChecksum);
         }
     }
 
-    private static int calibrate(Probe probe, boolean reverse) {
-        int iterations = Math.max(1_000, 50_000 / probe.width);
+    private static long expectedChecksum(long[] queryHashes, int iterations) {
+        long expected = 0;
+        for (int i = 0; i < iterations; ++i) {
+            expected = expected * 31 + queryHashes[i & (PARITY_SAMPLES - 1)];
+        }
+        return expected;
+    }
+
+    private static void requireChecksum(Probe probe, Backend backend, Sample result, long expected) {
+        if (result.consumed != expected) {
+            throw new AssertionError(probe.label() + " " + backend + " timed checksum=" + result.consumed
+                + " expected=" + expected);
+        }
+    }
+
+    private static int calibrate(Probe probe, Backend backend, int seed, long[] queryHashes) {
+        int iterations = seed;
         for (int round = 0; round < 8; ++round) {
+            final long expected = expectedChecksum(queryHashes, iterations);
             long minimumCpu = Long.MAX_VALUE;
-            long expected = 0;
-            double factor = 2.0;
-            for (int slot = 0; slot < BACKENDS.length; ++slot) {
-                final Backend backend = ordered(round, slot, reverse);
+            for (int window = 0; window < CALIBRATION_WINDOWS; ++window) {
                 final Sample result = sample(probe, backend, iterations);
-                if (slot == 0) expected = result.consumed;
-                else if (result.consumed != expected) throw new AssertionError(probe.label() + " calibration checksum " + backend);
+                requireChecksum(probe, backend, result, expected);
                 checksum += result.consumed;
                 minimumCpu = Math.min(minimumCpu, result.cpuNanos);
-                // Zero CPU ticks guide growth only; no zero-CPU measurement is published.
-                final double estimate = result.cpuNanos > 0
-                    ? (double) TARGET_SAMPLE_CPU_NS / result.cpuNanos
-                    : 2.0 * TARGET_SAMPLE_CPU_NS / Math.max(1L, result.nanos);
-                factor = Math.max(factor, estimate * 1.25);
+                System.err.printf(Locale.ROOT,
+                    "calibration-window %s backend=%s candidate=%d window=%d iterations=%d cpu-ns=%d wall-ns=%d checksum=%d%n",
+                    probe.label(), backend, round + 1, window + 1, iterations,
+                    result.cpuNanos, result.nanos, result.consumed);
             }
             if (minimumCpu >= TARGET_SAMPLE_CPU_NS) {
-                System.err.printf(Locale.ROOT, "calibration %s iterations=%d min-cpu-ms=%.2f%n",
-                    probe.label(), iterations, minimumCpu / 1_000_000.0);
+                System.err.printf(Locale.ROOT, "calibration %s backend=%s iterations=%d windows=%d min-cpu-ms=%.2f%n",
+                    probe.label(), backend, iterations, CALIBRATION_WINDOWS, minimumCpu / 1_000_000.0);
                 return iterations;
             }
+            // A zero CPU tick takes the bounded maximum growth and cannot qualify a candidate.
+            final double estimate = (double) TARGET_SAMPLE_CPU_NS / Math.max(1L, minimumCpu);
+            final double factor = Math.max(2.0, estimate * 1.25);
             final int next = (int) Math.min(MAX_ITERATIONS, Math.ceil(iterations * Math.min(16.0, factor)));
             if (next <= iterations) break;
             iterations = next;
         }
-        throw new IllegalStateException(probe.label() + " CPU calibration failed within 8 rounds / "
+        throw new IllegalStateException(probe.label() + " " + backend + " CPU calibration failed within 8 rounds / "
             + MAX_ITERATIONS + " iterations; no result accepted");
     }
 
@@ -247,6 +294,9 @@ public final class EntityTargetSamplerBenchmark {
             }
         }
         final long elapsed = System.nanoTime() - start;
+        if (elapsed > MAX_SAMPLE_WALL_NS) {
+            throw new IllegalStateException(probe.label() + " " + backend + " sample exceeded 5s; no result accepted");
+        }
         final long cpuElapsed = COUNTERS.getCurrentThreadCpuTime() - beforeCpu;
         final long allocated = COUNTERS.getThreadAllocatedBytes(thread) - beforeBytes;
         if (cpuElapsed < 0 || allocated < 0) throw new IllegalStateException("Thread counters moved backwards");

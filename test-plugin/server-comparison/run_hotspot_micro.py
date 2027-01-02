@@ -1,7 +1,7 @@
 """在独立 JVM 中初筛热点候选，保留预热、正式样本和输入指纹。
 
-只编译 microbench/ 中的隔离探针，不修改服务器代码。rain 使用指定的两份
-runtime，component 在 baseline runtime 上比较探针内部的两种容器。输出只用于
+只编译 microbench/ 中的隔离探针，不修改服务器代码。rain 和 fluid 使用指定的两份
+runtime，component 系列在 baseline runtime 上比较探针内部的两种容器。输出只用于
 初筛及诊断，不能据此声称整服提速。--jit-log 产生单独的编译诊断批次。
 """
 
@@ -20,7 +20,12 @@ PROBES = {
     "rain": ("RainExtinguishProbe", ("dry-none", "dry-burning", "dry-mixed", "control")),
     "component": ("ComponentLookupProbe",
                   ("prototype-enchantments", "prototype-max-stack", "fallback", "patched-empty")),
+    "component-key-gate": ("ComponentLookupProbe",
+                           ("prototype-enchantments", "prototype-max-stack", "fallback", "patched-empty")),
+    "fluid": ("FluidPushProbe", ("dry", "shallow", "deep", "lava", "boundary", "cross",
+                                  "not-pushed", "world-top", "zero-flow", "unloaded")),
 }
+RUNTIME_PROBES = frozenset(("rain", "fluid"))
 
 
 def sha(path):
@@ -75,10 +80,27 @@ def fork_metrics(rows):
     return metrics
 
 
+def validate_repeatable_probe(probe, rows, layout):
+    if probe != "fluid":
+        return
+    batch_size = layout["operationsPerBatch"]
+    expected = layout["expectedBatchChecksum"]
+    if type(batch_size) is not int or batch_size < 1 or type(expected) is not int:
+        raise ValueError("Invalid repeatable fixture identity")
+    for row in rows:
+        if row["operations"] % batch_size:
+            raise ValueError("Incomplete fluid operation batch")
+        checksum = (expected * (row["operations"] // batch_size) + 2**63) % 2**64 - 2**63
+        if row["checksum"] != checksum:
+            raise ValueError("Fluid checksum is not replayable")
+
+
 def summarize(runs):
     summary = {}
     for probe, scenario in dict.fromkeys((run["probe"], run["scenario"]) for run in runs):
         selected = [run for run in runs if (run["probe"], run["scenario"]) == (probe, scenario)]
+        if probe == "fluid" and len({run["layout"]["expectedBatchChecksum"] for run in selected}) != 1:
+            raise ValueError("Fluid results differ across runtimes or forks")
         group = {}
         for variant in ("baseline", "candidate"):
             forks = [fork_metrics(run["samples"]) for run in selected if run["variant"] == variant]
@@ -128,7 +150,8 @@ def execute(args):
     selected = PROBES if args.probe == "all" else {args.probe: PROBES[args.probe]}
     if args.scenario and (len(selected) != 1 or args.scenario not in next(iter(selected.values()))[1]):
         raise ValueError("Select one probe and one of its scenarios")
-    sources = [SOURCE / "MicroProbeSupport.java"] + [SOURCE / f"{entry[0]}.java" for entry in selected.values()]
+    sources = [SOURCE / "MicroProbeSupport.java"] + list(dict.fromkeys(
+        SOURCE / f"{entry[0]}.java" for entry in selected.values()))
     for path in sources:
         path.resolve(strict=True)
     java_home = java.parent.parent
@@ -160,9 +183,11 @@ def execute(args):
                 for pair, variant in fork_order(args.forks):
                     directory = output / probe / scenario / f"{pair}-{variant}"
                     directory.mkdir(parents=True)
-                    runtime = runtimes[variant] if probe == "rain" else runtimes["baseline"]
+                    runtime = runtimes[variant] if probe in RUNTIME_PROBES else runtimes["baseline"]
                     command = [str(java), "--enable-preview", "--enable-native-access=ALL-UNNAMED",
                                "-Dlattice.native.download=false", "-Xms512m", "-Xmx512m"]
+                    if probe == "component-key-gate":
+                        command.append("-Dlattice.micro.component.key-gate=true")
                     if args.jit_log:
                         command += ["-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation",
                                     "-XX:LogFile=jit.xml"]
@@ -174,6 +199,7 @@ def execute(args):
                                  max(120, 60 + (args.warmups + args.samples) * args.duration_ms / 1000))
                     rows, layout = parse_samples(log_path.read_text(encoding="utf-8"), variant, scenario,
                                                  args.warmups, args.samples, args.duration_ms)
+                    validate_repeatable_probe(probe, rows, layout)
                     run = dict(probe=probe, scenario=scenario, pair=pair, variant=variant,
                                runtimeSha256=inputs[str(runtime)], log=str(log_path), samples=rows, layout=layout)
                     runs.append(run)

@@ -24,4 +24,14 @@ gradle.projectsEvaluated {
         systemProperty 'entityAudit.samples', server.findProperty('entityAudit.samples') ?: '21'
         systemProperty 'entityAudit.rounds', server.findProperty('entityAudit.rounds') ?: '256'
     }
+    server.tasks.register('entityQueryProductionBenchmark', JavaExec) {
+        dependsOn server.tasks.named('testClasses')
+        classpath = server.sourceSets.test.runtimeClasspath
+        mainClass = 'com.latticemc.lattice.nativelib.EntityQueryProductionBenchmark'
+        jvmArgs '--enable-native-access=ALL-UNNAMED', '--illegal-native-access=deny', '-Xms512m', '-Xmx512m'
+        systemProperty 'lattice.native.path', gradle.rootProject.file('build/lattice-native/lattice.dll').absolutePath
+        systemProperty 'lattice.native.download', 'false'
+        systemProperty 'lattice.entityQueryProductionBenchmark.reverse', server.findProperty('entityQueryBenchmarkReverse') ?: 'false'
+        args 'sorted', '512', 'full'
+    }
 }

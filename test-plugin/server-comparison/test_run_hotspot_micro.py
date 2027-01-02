@@ -62,6 +62,19 @@ class ProtocolTest(unittest.TestCase):
         self.assertIsNone(metrics["cpuNsPerOp"])
         self.assertIsNone(metrics["bytesPerOp"])
 
+    def test_repeatable_fluid_checksums_cover_every_batch_and_runtime(self):
+        layout = dict(operationsPerBatch=1024, expectedBatchChecksum=2**63 - 1)
+        rows = [dict(operations=2048, checksum=-2)]
+        probe.validate_repeatable_probe("fluid", rows, layout)
+        with self.assertRaisesRegex(ValueError, "not replayable"):
+            probe.validate_repeatable_probe("fluid", [dict(operations=2048, checksum=0)], layout)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            probe.validate_repeatable_probe("fluid", [dict(operations=1025, checksum=0)], layout)
+        runs = [dict(probe="fluid", scenario="dry", layout=layout),
+                dict(probe="fluid", scenario="dry", layout=dict(expectedBatchChecksum=0))]
+        with self.assertRaisesRegex(ValueError, "differ across"):
+            probe.summarize(runs)
+
     def test_summary_weights_forks_equally_and_keeps_bad_pairs(self):
         runs = []
         for pair, variant, elapsed, operations in ((1, "baseline", 1000, 100),
@@ -85,7 +98,7 @@ class ExecutionTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.sources = self.root / "sources"
         self.sources.mkdir()
-        for name in ("MicroProbeSupport", "RainExtinguishProbe", "ComponentLookupProbe"):
+        for name in ("MicroProbeSupport", "RainExtinguishProbe", "ComponentLookupProbe", "FluidPushProbe"):
             (self.sources / f"{name}.java").write_text("source")
         for name in ("java.exe", "javac.exe", "baseline.jar", "candidate.jar"):
             (self.root / name).write_bytes(name.encode())
@@ -108,7 +121,10 @@ class ExecutionTest(unittest.TestCase):
         self.calls.append(command)
         if command[0].endswith("java.exe"):
             variant, scenario, warmups, samples, duration = command[-5:]
-            kwargs["stdout"].write(sample_log(variant, scenario, int(warmups), int(samples), int(duration)).encode())
+            log = sample_log(variant, scenario, int(warmups), int(samples), int(duration))
+            if command[-6].endswith("FluidPushProbe"):
+                log = log.replace("HOTSPOT_LAYOUT {}", 'HOTSPOT_LAYOUT {"operationsPerBatch":1024,"expectedBatchChecksum":-20480}')
+            kwargs["stdout"].write(log.encode())
         return SimpleNamespace(returncode=0)
 
     def execute(self, child=None):
@@ -138,6 +154,24 @@ class ExecutionTest(unittest.TestCase):
         result = self.execute()
         self.assertEqual({probe.sha(self.args.baseline)}, {row["runtimeSha256"] for row in result["runs"]})
         self.assertEqual(5, len(self.calls))
+
+    def test_key_gate_both_variants_bind_the_selected_strategy(self):
+        self.args.probe = "component-key-gate"
+        self.args.scenario = "fallback"
+        result = self.execute()
+        self.assertEqual({probe.sha(self.args.baseline)}, {row["runtimeSha256"] for row in result["runs"]})
+        for command in self.calls[1:]:
+            self.assertIn("-Dlattice.micro.component.key-gate=true", command)
+        self.assertEqual(1, sum(path.endswith("ComponentLookupProbe.java") for path in self.calls[0]))
+
+    def test_fluid_variants_use_separate_audited_runtimes(self):
+        self.args.probe = "fluid"
+        self.args.scenario = "dry"
+        result = self.execute()
+        for row, command in zip(result["runs"], self.calls[1:]):
+            expected = getattr(self.args, row["variant"])
+            self.assertEqual(probe.sha(expected), row["runtimeSha256"])
+            self.assertIn(str(expected), command[command.index("-cp") + 1])
 
     def test_child_failure_is_preserved_without_summary(self):
         def failed(command, **kwargs):

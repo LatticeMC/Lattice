@@ -18,7 +18,7 @@ public final class NativeBiologicalAiBenchmark {
     private static final long TARGET_CPU_NS = 200_000_000L;
     private static final long MIN_CPU_NS = 100_000_000L;
     private static final long MAX_WALL_NS = 5_000_000_000L;
-    private static final int MAX_ITERATIONS = 20_000_000;
+    private static final int MAX_ITERATIONS = 200_000_000;
     private static volatile long blackhole;
 
     private NativeBiologicalAiBenchmark() {}
@@ -54,9 +54,11 @@ public final class NativeBiologicalAiBenchmark {
 
     private static void measure(Probe probe, Config config) {
         long parityChecksum = 0;
+        long[] queryHashes = new long[QUERY_COUNT];
         for (int query = 0; query < QUERY_COUNT; ++query) {
             Decision expected = probe.run(Backend.JAVA, query);
-            parityChecksum = parityChecksum * 31 + hash(expected);
+            queryHashes[query] = hash(expected);
+            parityChecksum = parityChecksum * 31 + queryHashes[query];
             for (Backend backend : BACKENDS) {
                 Decision actual = probe.run(backend, query);
                 if (!same(expected, actual)) {
@@ -65,71 +67,103 @@ public final class NativeBiologicalAiBenchmark {
                 }
             }
         }
-        int iterations = calibrate(probe, config);
+        int seed = roundQueries(config.iterations > 0 ? config.iterations
+                : Math.max(1_000, 50_000 / Math.max(1, probe.width)));
+        for (int round = 0; round < config.warmupRounds; ++round) {
+            for (int slot = 0; slot < BACKENDS.length; ++slot) {
+                Backend backend = ordered(round, slot, config.reverse);
+                Sample sample = sample(probe, backend, seed);
+                requireChecksum(probe, backend, expectedChecksum(queryHashes, seed), sample.consumed);
+                blackhole += sample.consumed;
+            }
+        }
+        int[] iterations = new int[BACKENDS.length];
+        long[] expectedChecksums = new long[BACKENDS.length];
+        for (int slot = 0; slot < BACKENDS.length; ++slot) {
+            Backend backend = ordered(0, slot, config.reverse);
+            int index = backend.ordinal();
+            iterations[index] = calibrate(probe, backend, seed, queryHashes);
+            expectedChecksums[index] = expectedChecksum(queryHashes, iterations[index]);
+        }
         double[][] wall = new double[BACKENDS.length][config.sampleCount];
         double[][] cpu = new double[BACKENDS.length][config.sampleCount];
         double[][] bytes = new double[BACKENDS.length][config.sampleCount];
         long[] checksums = new long[BACKENDS.length];
         for (int round = -config.warmupRounds; round < config.sampleCount; ++round) {
-            long expectedChecksum = 0;
             for (int slot = 0; slot < BACKENDS.length; ++slot) {
                 Backend backend = ordered(round + config.warmupRounds, slot, config.reverse);
-                Sample sample = sample(probe, backend, iterations);
-                if (slot == 0) expectedChecksum = sample.consumed;
-                else requireChecksum(probe, backend, expectedChecksum, sample.consumed);
-                blackhole += sample.consumed;
                 int index = backend.ordinal();
+                int count = iterations[index];
+                Sample sample = sample(probe, backend, count);
+                requireChecksum(probe, backend, expectedChecksums[index], sample.consumed);
+                blackhole += sample.consumed;
                 checksums[index] = sample.consumed;
                 if (round >= 0) {
                     if (sample.cpuNanos < MIN_CPU_NS) {
                         throw new IllegalStateException(probe.shape() + " width=" + probe.width + " " + backend
-                                + " CPU sample too short: " + sample.cpuNanos + "ns; iterations=" + iterations);
+                                + " CPU sample too short: " + sample.cpuNanos + "ns; iterations=" + count);
                     }
-                    wall[index][round] = (double) sample.wallNanos / iterations;
-                    cpu[index][round] = (double) sample.cpuNanos / iterations;
-                    bytes[index][round] = (double) sample.bytes / iterations;
+                    System.out.printf(Locale.ROOT,
+                            "sample shape=%s width=%d backend=%s round=%d iterations=%d cpu-ns=%d wall-ns=%d%n",
+                            probe.shape(), probe.width, backend, round, count, sample.cpuNanos, sample.wallNanos);
+                    wall[index][round] = (double) sample.wallNanos / count;
+                    cpu[index][round] = (double) sample.cpuNanos / count;
+                    bytes[index][round] = (double) sample.bytes / count;
                 }
             }
         }
         for (Backend backend : BACKENDS) {
             int index = backend.ordinal();
             System.out.printf(Locale.ROOT, "%s,%d,%s,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%d%n",
-                    probe.shape(), probe.width, backend, iterations,
+                    probe.shape(), probe.width, backend, iterations[index],
                     percentile(wall[index], 0.5), percentile(wall[index], 0.9),
                     percentile(cpu[index], 0.5), percentile(cpu[index], 0.9),
                     percentile(bytes[index], 0.5), checksums[index], parityChecksum);
         }
     }
 
-    private static int calibrate(Probe probe, Config config) {
-        int iterations = config.iterations > 0 ? config.iterations
-                : Math.max(1_000, 50_000 / Math.max(1, probe.width));
-        for (int round = 0; round < 8; ++round) {
-            long minimumCpu = Long.MAX_VALUE;
-            long expectedChecksum = 0;
-            double factor = 2;
-            for (int slot = 0; slot < BACKENDS.length; ++slot) {
-                Backend backend = ordered(round, slot, config.reverse);
-                Sample sample = sample(probe, backend, iterations);
-                if (slot == 0) expectedChecksum = sample.consumed;
-                else requireChecksum(probe, backend, expectedChecksum, sample.consumed);
-                blackhole += sample.consumed;
-                minimumCpu = Math.min(minimumCpu, sample.cpuNanos);
-                double estimate = sample.cpuNanos > 0 ? (double) TARGET_CPU_NS / sample.cpuNanos
-                        : 2.0 * TARGET_CPU_NS / Math.max(1L, sample.wallNanos);
-                factor = Math.max(factor, estimate * 1.25);
-            }
-            if (minimumCpu >= TARGET_CPU_NS) {
-                System.out.printf(Locale.ROOT, "calibration shape=%s width=%d iterations=%d min-cpu-ms=%.2f%n",
-                        probe.shape(), probe.width, iterations, minimumCpu / 1_000_000.0);
+    private static int calibrate(Probe probe, Backend backend, int seed, long[] queryHashes) {
+        int iterations = seed;
+        for (int round = 0; round < 10; ++round) {
+            Sample sample = sample(probe, backend, iterations);
+            requireChecksum(probe, backend, expectedChecksum(queryHashes, iterations), sample.consumed);
+            blackhole += sample.consumed;
+            if (sample.cpuNanos >= TARGET_CPU_NS) {
+                System.out.printf(Locale.ROOT,
+                        "calibration shape=%s width=%d backend=%s iterations=%d cpu-ms=%.2f%n",
+                        probe.shape(), probe.width, backend, iterations, sample.cpuNanos / 1_000_000.0);
                 return iterations;
             }
-            int next = (int) Math.min(MAX_ITERATIONS, Math.ceil(iterations * Math.min(16, factor)));
+            double estimate = sample.cpuNanos > 0 ? (double) TARGET_CPU_NS / sample.cpuNanos
+                    : 2.0 * TARGET_CPU_NS / Math.max(1L, sample.wallNanos);
+            double factor = Math.max(2, estimate * 1.25);
+            int next = roundQueries((int) Math.min(MAX_ITERATIONS, Math.ceil(iterations * Math.min(16, factor))));
             if (next <= iterations) break;
             iterations = next;
         }
-        throw new IllegalStateException(probe.shape() + " width=" + probe.width
-                + " calibration failed within 8 rounds / " + MAX_ITERATIONS + " iterations");
+        throw new IllegalStateException(probe.shape() + " width=" + probe.width + " " + backend
+                + " calibration failed within 10 rounds / " + MAX_ITERATIONS + " iterations");
+    }
+
+    private static int roundQueries(int iterations) {
+        return Math.min(MAX_ITERATIONS, Math.addExact(iterations, QUERY_COUNT - 1) / QUERY_COUNT * QUERY_COUNT);
+    }
+
+    private static long expectedChecksum(long[] queryHashes, int iterations) {
+        // Compose repeated 64-query blocks outside measurement, with normal long overflow.
+        long blockMultiplier = 1;
+        long blockHash = 0;
+        for (long queryHash : queryHashes) {
+            blockMultiplier *= 31;
+            blockHash = blockHash * 31 + queryHash;
+        }
+        long value = 0;
+        for (int blocks = iterations / QUERY_COUNT; blocks != 0; blocks >>>= 1) {
+            if ((blocks & 1) != 0) value = value * blockMultiplier + blockHash;
+            blockHash = blockHash * blockMultiplier + blockHash;
+            blockMultiplier *= blockMultiplier;
+        }
+        return value;
     }
 
     private static Backend ordered(int round, int slot, boolean reverse) {

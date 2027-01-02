@@ -35,8 +35,10 @@ import sun.misc.Unsafe;
  * Java 21 can run the Java/JNI modes; FFM capability requires the production Java 25 artifact.
  *
  * <p>Timed queries have no predicate or cap. Clustered bounds naturally reject the spatial
- * index, admitting the production FFM shape at 256/257/512 entities. The index shape instead
- * retains the spatial index, which must win even when native/FFM is available. Before timing,
+ * index. Production admits FFM only at exactly 256 entities with storage stride 256;
+ * 257/512 use the Java loop when FFM is available. JNI retains its production threshold.
+ * Earlier logs admitting FFM at counts {@code >=256} describe the old candidate, not this gate.
+ * The index shape retains the spatial index, which must win even when native/FFM is available. Before timing,
  * all three sizes and both shapes check ordered entity identity, predicate call order, exclusion,
  * touching faces, and limited-query caps against one Java reference using real entity getters.
  *
@@ -265,7 +267,7 @@ public final class EntitySectionProductionBenchmark {
         return bean;
     }
 
-    private static Unsafe allocator() throws ReflectiveOperationException {
+    static Unsafe allocator() throws ReflectiveOperationException {
         final Field field = field(Unsafe.class, "theUnsafe");
         return (Unsafe) field.get(null);
     }
@@ -276,7 +278,7 @@ public final class EntitySectionProductionBenchmark {
         return field;
     }
 
-    private static Object read(Object object, String name) throws ReflectiveOperationException {
+    static Object read(Object object, String name) throws ReflectiveOperationException {
         return field(object.getClass(), name).get(object);
     }
 
@@ -322,7 +324,7 @@ public final class EntitySectionProductionBenchmark {
         }
     }
 
-    private static final class Fixture {
+    static final class Fixture {
         final FixtureEntity[] entities;
         final AABB[] initial;
         final AABB[] queries = new AABB[PHASES];
@@ -458,15 +460,18 @@ public final class EntitySectionProductionBenchmark {
             final boolean rejected = (boolean) read(section, "spatialAabbRejected");
             final boolean plane = read(section, "aabbs") != null;
             final int stride = ((Object[]) read(section, "storage")).length;
-            if (grid != this.indexed || rejected == this.indexed || plane != (!this.indexed && available)
+            final boolean ffmShape = this.entities.length == 256 && stride == 256;
+            final boolean expectedPlane = !this.indexed && available && (!ffm || ffmShape);
+            if (grid != this.indexed || rejected == this.indexed || plane != expectedPlane
                 || this.slice.hasNativeAabbCache() != (grid || plane)) {
                 throw new AssertionError("Unexpected production selector: " + this.name()
-                    + " grid=" + grid + " rejected=" + rejected + " plane=" + plane);
+                    + " grid=" + grid + " rejected=" + rejected + " plane=" + plane
+                    + " expected-plane=" + expectedPlane + " stride=" + stride);
             }
             final String route = grid ? "spatial-index" : plane ? ffm ? "ffm" : "jni" : "java-linear";
             emit("route case=%s route=%s grid=%b grid-rejected=%b plane=%b count=%d stride=%d ffm-256-critical-eligible=%b",
                 this.name(), route, grid, rejected, plane, this.entities.length, stride,
-                plane && ffm && this.entities.length <= 256);
+                plane && ffm && ffmShape);
         }
     }
 
@@ -482,7 +487,7 @@ public final class EntitySectionProductionBenchmark {
         }
     }
 
-    private static final class FixtureEntity extends Entity {
+    static final class FixtureEntity extends Entity {
         FixtureEntity(int id) {
             super(EntityType.PIG, null);
             this.setId(id);

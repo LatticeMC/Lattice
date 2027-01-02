@@ -34,8 +34,9 @@ import sun.misc.Unsafe;
 /**
  * Measures entity getters, column packing, ID lookup, query and caller consumption together.
  *
- * <p>Arguments: {@code [sorted|unsorted|both] [32,128,256,512,1024] [1|full|both]}.
- * Defaults are sorted, all five widths, and both caps. Set
+ * <p>Arguments: {@code [sorted|unsorted|both] [32,128,256,257,512,1024] [1|full|both]}.
+ * Defaults are sorted, widths {@code 32,128,256,512,1024}, and both caps.
+ * Select {@code 256,257} to compare the adjacent full-entry widths. Set
  * {@code -Dlattice.entityQueryProductionBenchmark.reverse=true} for reversed backend order.
  * Native access and the JNI library must already be configured by the runner; missing JNI
  * or FFM is a hard failure. This main method is deliberately not a JUnit test.
@@ -98,11 +99,11 @@ public final class EntityQueryProductionBenchmark {
         final int[] widths = args.length > 1
             ? Arrays.stream(args[1].split(",")).mapToInt(Integer::parseInt).toArray()
             : new int[] {32, 128, 256, 512, 1024};
-        if (widths.length == 0 || widths.length > 5 || Arrays.stream(widths).distinct().count() != widths.length) {
-            throw new IllegalArgumentException("Select one to five distinct supported widths");
+        if (widths.length == 0 || widths.length > 6 || Arrays.stream(widths).distinct().count() != widths.length) {
+            throw new IllegalArgumentException("Select one to six distinct supported widths");
         }
         for (int width : widths) {
-            if (width != 32 && width != 128 && width != 256 && width != 512 && width != 1024) {
+            if (width != 32 && width != 128 && width != 256 && width != 257 && width != 512 && width != 1024) {
                 throw new IllegalArgumentException("Unsupported width: " + width);
             }
         }
@@ -120,14 +121,17 @@ public final class EntityQueryProductionBenchmark {
             Runtime.version(), LatticeNative.cpuSummary(), reverse, group, WARMUPS, SAMPLES,
             CALIBRATION_CPU_NS, MIN_SAMPLE_CPU_NS, MAX_SAMPLE_WALL_NS);
         emit("boundary=real-villager-getters+packing+id-map+explicit-backend+predicate+list+post-predicate-cap-consumption");
-        emit("sample,group,width,cap,stage,round,backend,iterations,wall-ns,cpu-ns,allocated-bytes,checksum");
-        emit("summary,group,width,cap,backend,iterations,wall-p50-ns/op,wall-p90-ns/op,cpu-p50-ns/op,cpu-p90-ns/op,bytes-p50/op,parity-checksum");
+        emit("sample,group,width,output-capacity,cap,stage,round,backend,iterations,wall-ns,cpu-ns,allocated-bytes,checksum");
+        emit("summary,group,width,output-capacity,cap,backend,iterations,wall-p50-ns/op,wall-p90-ns/op,cpu-p50-ns/op,cpu-p90-ns/op,bytes-p50/op,parity-checksum");
         for (int width : widths) {
             for (boolean sorted : new boolean[] {true, false}) {
                 if (sorted && group.equals("unsorted") || !sorted && group.equals("sorted")) continue;
                 for (int cap : new int[] {1, width}) {
                     if (cap == 1 && capOption.equals("full") || cap != 1 && capOption.equals("1")) continue;
-                    measure(new Probe(factory, width, cap, sorted), bean, reverse);
+                    int[] outputCapacities = sorted && width == 512 ? new int[] {512, 768} : new int[] {width};
+                    for (int outputCapacity : outputCapacities) {
+                        measure(new Probe(factory, width, outputCapacity, cap, sorted), bean, reverse);
+                    }
                 }
             }
         }
@@ -158,8 +162,8 @@ public final class EntityQueryProductionBenchmark {
             Arrays.sort(wall);
             Arrays.sort(cpu);
             Arrays.sort(bytes);
-            emit("summary,%s,%d,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d",
-                probe.group(), probe.width, probe.capLabel(), probe.label(backend), iterations,
+            emit("summary,%s,%d,%d,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d",
+                probe.group(), probe.width, probe.outputCapacity, probe.capLabel(), probe.label(backend), iterations,
                 wall[4], wall[8], cpu[4], cpu[8], bytes[4], parity);
         }
     }
@@ -180,8 +184,8 @@ public final class EntityQueryProductionBenchmark {
                 factor = Math.max(factor, estimate * 1.25);
             }
             if (minimumCpu >= CALIBRATION_CPU_NS) {
-                emit("calibrated,%s,%d,%s,stage=%s,iterations=%d,min-cpu-ns=%d",
-                    probe.group(), probe.width, probe.capLabel(), stage, iterations, minimumCpu);
+                emit("calibrated,%s,%d,%d,%s,stage=%s,iterations=%d,min-cpu-ns=%d",
+                    probe.group(), probe.width, probe.outputCapacity, probe.capLabel(), stage, iterations, minimumCpu);
                 return iterations;
             }
             final int next = (int) Math.min(MAX_ITERATIONS, Math.ceil(iterations * Math.min(16.0, factor)));
@@ -207,8 +211,8 @@ public final class EntityQueryProductionBenchmark {
                     + " expected=" + expected + " actual=" + value.checksum);
             }
             blackhole = Long.rotateLeft(blackhole, 1) ^ value.checksum;
-            emit("sample,%s,%d,%s,%s,%d,%s,%d,%d,%d,%d,%d",
-                probe.group(), probe.width, probe.capLabel(), stage, round, probe.label(backend),
+            emit("sample,%s,%d,%d,%s,%s,%d,%s,%d,%d,%d,%d,%d",
+                probe.group(), probe.width, probe.outputCapacity, probe.capLabel(), stage, round, probe.label(backend),
                 iterations, value.wallNanos, value.cpuNanos, value.allocatedBytes, value.checksum);
             if (measured != null) {
                 if (value.cpuNanos < MIN_SAMPLE_CPU_NS) {
@@ -280,6 +284,7 @@ public final class EntityQueryProductionBenchmark {
     private static final class Probe {
         private final FixtureFactory factory;
         private final int width;
+        private final int outputCapacity;
         private final int cap;
         private final boolean sorted;
         private final Input[] inputs = new Input[PHASES];
@@ -295,9 +300,10 @@ public final class EntityQueryProductionBenchmark {
         private final double[] distances;
         private int lastMatches;
 
-        private Probe(FixtureFactory factory, int width, int cap, boolean sorted) throws Throwable {
+        private Probe(FixtureFactory factory, int width, int outputCapacity, int cap, boolean sorted) throws Throwable {
             this.factory = factory;
             this.width = width;
+            this.outputCapacity = outputCapacity;
             this.cap = cap;
             this.sorted = sorted;
             this.ids = new int[width];
@@ -306,8 +312,8 @@ public final class EntityQueryProductionBenchmark {
             this.boxes = new double[width * NativeEntityQuery.AABB_STRIDE];
             this.alive = new boolean[width];
             this.spectators = new boolean[width];
-            this.outputIds = new int[width];
-            this.distances = sorted ? new double[width * 2] : null;
+            this.outputIds = new int[outputCapacity];
+            this.distances = sorted ? new double[outputCapacity * 2] : null;
             this.byId.ensureCapacity(width);
             final List<LivingEntity> entities = new ArrayList<>(width);
             for (int i = 0; i < width; ++i) entities.add(factory.create(i));
@@ -342,7 +348,8 @@ public final class EntityQueryProductionBenchmark {
         }
 
         private String description() {
-            return this.group() + " width=" + this.width + " cap=" + this.capLabel();
+            return this.group() + " width=" + this.width + " output-capacity=" + this.outputCapacity
+                + " cap=" + this.capLabel();
         }
 
         private List<LivingEntity> direct(Input input) throws Throwable {
@@ -476,8 +483,8 @@ public final class EntityQueryProductionBenchmark {
                     if (!this.byId.isEmpty()) throw new AssertionError("Scratch map not released");
                 }
             }
-            emit("parity,%s,%d,%s,phases=%d,checksum=%d,JNI=required,FFM=required",
-                this.group(), this.width, this.capLabel(), PHASES, parity);
+            emit("parity,%s,%d,%d,%s,phases=%d,checksum=%d,JNI=required,FFM=required",
+                this.group(), this.width, this.outputCapacity, this.capLabel(), PHASES, parity);
             return parity;
         }
 
