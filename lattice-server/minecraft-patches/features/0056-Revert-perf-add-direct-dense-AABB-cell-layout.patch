@@ -6,7 +6,7 @@ Subject: [PATCH] Revert "perf: add direct dense AABB cell layout"
 This reverts commit 4bfc5364df73e4fd08456bead8277721bf8206f2.
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
-index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43c3dfbbd4 100644
+index a87b204e8a8a6ba52033868bd54931e030604fe3..c45ca310ad23731538a859a751147fdfefbb03b6 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 @@ -6,8 +6,10 @@ import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData;
@@ -242,7 +242,8 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
 -        private final int originY;
 -        private final int originZ;
 -        private boolean released;
--
++        private static final long OVERFLOW_CELL = Long.MIN_VALUE;
+ 
 -        SpatialAabbIndex(final int originX, final int originY, final int originZ) {
 -            this.originX = originX;
 -            this.originY = originY;
@@ -252,19 +253,24 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
 -                SPATIAL_LIVE_INDEXES.increment();
 -            }
 -        }
-+        private static final long OVERFLOW_CELL = Long.MIN_VALUE;
++        private final Long2ObjectOpenHashMap<SpatialBucket<E>> cells = new Long2ObjectOpenHashMap<>();
++        private final Reference2LongOpenHashMap<E> cellByEntity = new Reference2LongOpenHashMap<>();
++        private final ArrayList<E> overflow = new ArrayList<>();
  
 -        int add(final int index, final AABB box) {
 -            final int cell = this.cellFor(box);
 -            this.add(index, cell);
 -            return cell;
--        }
-+        private final Long2ObjectOpenHashMap<SpatialBucket<E>> cells = new Long2ObjectOpenHashMap<>();
-+        private final Reference2LongOpenHashMap<E> cellByEntity = new Reference2LongOpenHashMap<>();
-+        private final ArrayList<E> overflow = new ArrayList<>();
++        SpatialAabbIndex(final int expectedSize) {
++            this.cellByEntity.defaultReturnValue(OVERFLOW_CELL);
++            this.cells.ensureCapacity(expectedSize);
+         }
  
 -        private void add(final int index, final int cell) {
--            if (cell == OVERFLOW_CELL) {
++        void add(final E entity, final AABB box) {
++            final long cell = this.cellFor(box);
++            this.cellByEntity.put(entity, cell);
+             if (cell == OVERFLOW_CELL) {
 -                if (this.overflowSize == this.overflow.length) {
 -                    this.overflow = Arrays.copyOf(this.overflow, this.overflow.length << 1);
 -                }
@@ -272,26 +278,26 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
 -                if (SPATIAL_AABB_STATS) {
 -                    SPATIAL_LIVE_OVERFLOW.increment();
 -                }
--                return;
--            }
++                this.overflow.add(entity);
+                 return;
+             }
 -            SpatialBucket bucket = this.getBucket(cell);
--            if (bucket == null) {
++            SpatialBucket<E> bucket = this.cells.get(cell);
+             if (bucket == null) {
 -                bucket = new SpatialBucket();
 -                this.putBucket(cell, bucket);
 -                if (SPATIAL_AABB_STATS) {
 -                    SPATIAL_LIVE_BUCKETS.increment();
 -                }
--            }
++                this.cells.put(cell, bucket = new SpatialBucket<>());
+             }
 -            bucket.add(index);
-+        SpatialAabbIndex(final int expectedSize) {
-+            this.cellByEntity.defaultReturnValue(OVERFLOW_CELL);
-+            this.cells.ensureCapacity(expectedSize);
++            bucket.add(entity);
          }
  
 -        void remove(final int index, final int cell) {
-+        void add(final E entity, final AABB box) {
-+            final long cell = this.cellFor(box);
-+            this.cellByEntity.put(entity, cell);
++        void remove(final E entity) {
++            final long cell = this.cellByEntity.removeLong(entity);
              if (cell == OVERFLOW_CELL) {
 -                for (int overflowIndex = 0; overflowIndex < this.overflowSize; ++overflowIndex) {
 -                    if (this.overflow[overflowIndex] == index) {
@@ -300,32 +306,6 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
 -                        if (SPATIAL_AABB_STATS) {
 -                            SPATIAL_LIVE_OVERFLOW.decrement();
 -                        }
--                        return;
--                    }
--                }
-+                this.overflow.add(entity);
-                 return;
-             }
--            final SpatialBucket bucket = this.getBucket(cell);
--            if (bucket != null && bucket.remove(index) && bucket.isEmpty()) {
--                this.removeBucket(cell);
--                if (SPATIAL_AABB_STATS) {
--                    SPATIAL_LIVE_BUCKETS.decrement();
--                }
-+            SpatialBucket<E> bucket = this.cells.get(cell);
-+            if (bucket == null) {
-+                this.cells.put(cell, bucket = new SpatialBucket<>());
-             }
-+            bucket.add(entity);
-         }
- 
--        void reindex(final int oldIndex, final int newIndex, final int cell) {
-+        void remove(final E entity) {
-+            final long cell = this.cellByEntity.removeLong(entity);
-             if (cell == OVERFLOW_CELL) {
--                for (int overflowIndex = 0; overflowIndex < this.overflowSize; ++overflowIndex) {
--                    if (this.overflow[overflowIndex] == oldIndex) {
--                        this.overflow[overflowIndex] = newIndex;
 +                for (int index = 0, len = this.overflow.size(); index < len; ++index) {
 +                    if (this.overflow.get(index) == entity) {
 +                        this.overflow.remove(index);
@@ -334,6 +314,28 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
                  }
                  return;
              }
+-            final SpatialBucket bucket = this.getBucket(cell);
+-            if (bucket != null && bucket.remove(index) && bucket.isEmpty()) {
+-                this.removeBucket(cell);
+-                if (SPATIAL_AABB_STATS) {
+-                    SPATIAL_LIVE_BUCKETS.decrement();
+-                }
++            final SpatialBucket<E> bucket = this.cells.get(cell);
++            if (bucket != null && bucket.remove(entity) && bucket.isEmpty()) {
++                this.cells.remove(cell);
+             }
+         }
+ 
+-        void reindex(final int oldIndex, final int newIndex, final int cell) {
+-            if (cell == OVERFLOW_CELL) {
+-                for (int overflowIndex = 0; overflowIndex < this.overflowSize; ++overflowIndex) {
+-                    if (this.overflow[overflowIndex] == oldIndex) {
+-                        this.overflow[overflowIndex] = newIndex;
+-                        return;
+-                    }
+-                }
+-                return;
+-            }
 -            final SpatialBucket bucket = this.getBucket(cell);
 -            if (bucket != null) {
 -                bucket.reindex(oldIndex, newIndex);
@@ -356,17 +358,14 @@ index d7fb5a9df9146e1e0963307e50c14cc191714ed7..9b69d76b7910afebe55a2730a7648d43
 -            }
 -            if (liveBuckets != 0L) {
 -                SPATIAL_LIVE_BUCKETS.add(-liveBuckets);
-+            final SpatialBucket<E> bucket = this.cells.get(cell);
-+            if (bucket != null && bucket.remove(entity) && bucket.isEmpty()) {
-+                this.cells.remove(cell);
-             }
+-            }
 -            final int liveOverflow = this.overflowSize;
 -            if (liveOverflow != 0) {
 -                SPATIAL_LIVE_OVERFLOW.add(-liveOverflow);
 -            }
 -            SPATIAL_LIVE_INDEXES.decrement();
-         }
- 
+-        }
+-
 -        int update(final int index, final AABB box, final int oldCell) {
 -            final int newCell = this.cellFor(box);
 +        void update(final E entity, final AABB box) {

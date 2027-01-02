@@ -1,5 +1,11 @@
 package com.latticemc.lattice.nativelib;
 
+import static com.latticemc.lattice.nativelib.NativeApproachTargetSampler.CANDIDATE_STRIDE;
+import static com.latticemc.lattice.nativelib.NativeApproachTargetSampler.OBSTACLE_STRIDE;
+
+import com.latticemc.lattice.nativelib.NativeApproachTargetSampler.ForeignSamplers;
+import com.latticemc.lattice.nativelib.NativeApproachTargetSampler.PreferredDistanceSampler;
+
 public final class NativeHomeTargetSampler {
     private NativeHomeTargetSampler() {}
 
@@ -23,10 +29,10 @@ public final class NativeHomeTargetSampler {
         if (candidateCount < 0 || obstacleCount < 0) {
             throw new IllegalArgumentException("negative count");
         }
-        if (candidateCount > 0 && (candidateXyz == null || candidateXyz.length < candidateCount * 3)) {
+        if (candidateCount > 0 && (candidateXyz == null || candidateCount > candidateXyz.length / CANDIDATE_STRIDE)) {
             throw new IllegalArgumentException("candidate array too short");
         }
-        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleAabbs.length < obstacleCount * 6)) {
+        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleCount > obstacleAabbs.length / OBSTACLE_STRIDE)) {
             throw new IllegalArgumentException("obstacle array too short");
         }
 
@@ -34,6 +40,13 @@ public final class NativeHomeTargetSampler {
             LatticeNative.ensureLoaded();
         }
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount) && LatticeNative.isLoaded()) {
+            ForeignSamplers foreign = NativeApproachTargetSampler.foreignSamplers();
+            PreferredDistanceSampler sampler = foreign == null ? null : foreign.home();
+            if (sampler != null) {
+                return sampler.sample(candidateXyz, candidateCount,
+                        selfX, selfY, selfZ, homeX, homeY, homeZ,
+                        obstacleAabbs, obstacleCount, preferredDistance, minClearance);
+            }
             return nativeSampleHomeTarget(candidateXyz, candidateCount,
                     selfX, selfY, selfZ,
                     homeX, homeY, homeZ,
@@ -117,7 +130,7 @@ public final class NativeHomeTargetSampler {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    private static native int nativeSampleHomeTarget(
+    static native int nativeSampleHomeTarget(
             double[] candidateXyz,
             int candidateCount,
             double selfX,

@@ -14,7 +14,7 @@ Licensed under: LGPL-3.0-only (https://www.gnu.org/licenses/lgpl-3.0.html)
 Lattice preserves the original chunk-loading fallback when a chunk is not loaded.
 
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index 4e219f443478e96423c5b6d9d8f6f3e1a177c2d5..769ffd23d308c0d8e7b8c014c40561d9c713afae 100644
+index e637812703871ffa1936243c53ef97d129ae48ca..55f3fdbd3491ac1336a57e2b7d8e98387dad22e4 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -123,6 +123,7 @@ import net.minecraft.world.level.block.Rotation;
@@ -43,7 +43,9 @@ index 4e219f443478e96423c5b6d9d8f6f3e1a177c2d5..769ffd23d308c0d8e7b8c014c40561d9
      private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector stepBasedCollector) {
          if (this.isAffectedByBlocks()) {
              LongSet set = this.visitedBlocks;
--
++            this.insideBlockCachedChunk = null;
++            this.insideBlockCachedChunkPos = Long.MIN_VALUE;
+ 
 -            for (Entity.Movement movement : movements) {
 -                Vec3 vec3 = movement.from;
 -                Vec3 vec31 = movement.to().subtract(movement.from());
@@ -55,9 +57,6 @@ index 4e219f443478e96423c5b6d9d8f6f3e1a177c2d5..769ffd23d308c0d8e7b8c014c40561d9
 -                            Vec3 vec32 = vec3.relative(axis.getPositive(), d);
 -                            i -= this.checkInsideBlocks(vec3, vec32, stepBasedCollector, set, i);
 -                            vec3 = vec32;
-+            this.insideBlockCachedChunk = null;
-+            this.insideBlockCachedChunkPos = Long.MIN_VALUE;
-+
 +            try {
 +                for (Entity.Movement movement : movements) {
 +                    Vec3 vec3 = movement.from;

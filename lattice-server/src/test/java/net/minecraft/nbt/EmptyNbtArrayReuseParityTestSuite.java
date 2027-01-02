@@ -63,6 +63,37 @@ class EmptyNbtArrayReuseParityTestSuite {
         assertNotSame(first.getAsLongArray(), copy.getAsLongArray());
     }
 
+    @Test
+    void mutatingOneClearedTagDoesNotAffectAnotherClearedTag() {
+        ByteArrayTag firstBytes = new ByteArrayTag(new byte[]{1});
+        ByteArrayTag secondBytes = new ByteArrayTag(new byte[]{2});
+        firstBytes.clear();
+        secondBytes.clear();
+        assertSame(firstBytes.getAsByteArray(), secondBytes.getAsByteArray());
+
+        firstBytes.addTag(0, ByteTag.valueOf((byte)9));
+
+        assertEquals(1, firstBytes.size());
+        assertEquals(0, secondBytes.size());
+        assertArrayEquals(new byte[0], secondBytes.getAsByteArray());
+
+        IntArrayTag firstInts = new IntArrayTag(new int[]{1});
+        IntArrayTag secondInts = new IntArrayTag(new int[]{2});
+        firstInts.clear();
+        secondInts.clear();
+        firstInts.addTag(0, IntTag.valueOf(9));
+        assertEquals(1, firstInts.size());
+        assertEquals(0, secondInts.size());
+
+        LongArrayTag firstLongs = new LongArrayTag(new long[]{1L});
+        LongArrayTag secondLongs = new LongArrayTag(new long[]{2L});
+        firstLongs.clear();
+        secondLongs.clear();
+        firstLongs.addTag(0, LongTag.valueOf(9L));
+        assertEquals(1, firstLongs.size());
+        assertEquals(0, secondLongs.size());
+    }
+
     private static byte[] write(Tag tag) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream output = new DataOutputStream(bytes)) {

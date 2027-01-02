@@ -5,7 +5,7 @@ Subject: [PATCH] perf: add direct dense AABB cell layout
 
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
-index 9b69d76b7910afebe55a2730a7648d43c3dfbbd4..d7fb5a9df9146e1e0963307e50c14cc191714ed7 100644
+index 89cb3ff6ae20a821a15c05c7d7ad7306d351c720..a87b204e8a8a6ba52033868bd54931e030604fe3 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 @@ -6,10 +6,8 @@ import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData;
@@ -233,10 +233,6 @@ index 9b69d76b7910afebe55a2730a7648d43c3dfbbd4..d7fb5a9df9146e1e0963307e50c14cc1
      private static final class SpatialAabbIndex<E extends Entity> {
  
 -        private static final long OVERFLOW_CELL = Long.MIN_VALUE;
--
--        private final Long2ObjectOpenHashMap<SpatialBucket<E>> cells = new Long2ObjectOpenHashMap<>();
--        private final Reference2LongOpenHashMap<E> cellByEntity = new Reference2LongOpenHashMap<>();
--        private final ArrayList<E> overflow = new ArrayList<>();
 +        private static final int OVERFLOW_CELL = -1;
 +
 +        private final SpatialBucket[] directCells;
@@ -246,7 +242,10 @@ index 9b69d76b7910afebe55a2730a7648d43c3dfbbd4..d7fb5a9df9146e1e0963307e50c14cc1
 +        private final int originY;
 +        private final int originZ;
 +        private boolean released;
-+
+ 
+-        private final Long2ObjectOpenHashMap<SpatialBucket<E>> cells = new Long2ObjectOpenHashMap<>();
+-        private final Reference2LongOpenHashMap<E> cellByEntity = new Reference2LongOpenHashMap<>();
+-        private final ArrayList<E> overflow = new ArrayList<>();
 +        SpatialAabbIndex(final int originX, final int originY, final int originZ) {
 +            this.originX = originX;
 +            this.originY = originY;
@@ -338,20 +337,21 @@ index 9b69d76b7910afebe55a2730a7648d43c3dfbbd4..d7fb5a9df9146e1e0963307e50c14cc1
 +                        return;
 +                    }
 +                }
-+                return;
-+            }
-+            final SpatialBucket bucket = this.getBucket(cell);
-+            if (bucket != null) {
-+                bucket.reindex(oldIndex, newIndex);
-+            }
-+        }
-+
-+        void release() {
-+            if (this.released) {
                  return;
              }
 -            this.remove(entity);
 -            this.add(entity, box);
++            final SpatialBucket bucket = this.getBucket(cell);
++            if (bucket != null) {
++                bucket.reindex(oldIndex, newIndex);
++            }
+         }
+ 
+-        int scan(final Entity except, final AABB box, final List<Entity> into,
++        void release() {
++            if (this.released) {
++                return;
++            }
 +            this.released = true;
 +            if (!SPATIAL_AABB_STATS) {
 +                return;
@@ -370,9 +370,8 @@ index 9b69d76b7910afebe55a2730a7648d43c3dfbbd4..d7fb5a9df9146e1e0963307e50c14cc1
 +                SPATIAL_LIVE_OVERFLOW.add(-liveOverflow);
 +            }
 +            SPATIAL_LIVE_INDEXES.decrement();
-         }
- 
--        int scan(final Entity except, final AABB box, final List<Entity> into,
++        }
++
 +        int update(final int index, final AABB box, final int oldCell) {
 +            final int newCell = this.cellFor(box);
 +            if (oldCell == newCell) {

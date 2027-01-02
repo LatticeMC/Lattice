@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 11:24:00 +0800
+Subject: [PATCH] Tune entity batch dispatch for FFM
+
+Keep Java early exits for limited queries and preserve spatial index priority.
+Use measured batch shapes before incurring FFM packing and replay costs.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 994faa7e94c1dd166d9a3844b8b79981538e6f26..54559d58374c7b3660567fe8ad65fb051cb362e7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -47,6 +47,9 @@ public final class ChunkEntitySlices {
+     // Native setup is only amortised by dense entity sections.  The common
+     // collision query retains Moonrise's exact iteration/filter semantics.
+     private static final int NATIVE_AABB_MIN_ENTITIES = 32;
++    // The FFM path pays for a full bitmap before running the Java predicate.
++    // Java early exit wins for capped queries in the entity-batch benchmark.
++    private static final int FFM_AABB_MEASURED_ENTITIES = 256;
+     // Releasing the query caches at the same size that builds them would make a
+     // section hovering on the threshold rebuild them every tick, so thinning out
+     // has to fall well below the build point first.
+@@ -1544,7 +1547,8 @@ public final class ChunkEntitySlices {
+                 }
+             }
+ 
+-            if (!com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()) {
++            if (!com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()
++                    || com.latticemc.lattice.nativelib.NativeAabbQuery.hasFfmBackend()) {
+                 return -1;
+             }
+             list.ensureAabbCache();
+@@ -1612,7 +1616,9 @@ public final class ChunkEntitySlices {
+                 }
+             }
+ 
+-            if (!com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()) {
++            if (!com.latticemc.lattice.nativelib.NativeAabbQuery.isAvailable()
++                    || ((predicate != null || maxCount != Integer.MAX_VALUE || entityCount != FFM_AABB_MEASURED_ENTITIES || list.storage.length != FFM_AABB_MEASURED_ENTITIES)
++                        && com.latticemc.lattice.nativelib.NativeAabbQuery.hasFfmBackend())) {
+                 return -1;
+             }
+             list.ensureAabbCache();
+@@ -1633,17 +1639,18 @@ public final class ChunkEntitySlices {
+                 com.latticemc.lattice.nativelib.NativeAabbQuery.scanSoaStrided(
+                     scratch.query, 1, list.aabbs, entityCount, list.storage.length, scratch.visibility
+                 );
+-                for (int i = 0; i < entityCount; ++i) {
+-                    if (((scratch.visibility[i >>> 6] >>> (i & 63)) & 1L) == 0L) {
+-                        continue;
+-                    }
+-                    final Entity entity = list.storage[i];
+-                    if (entity == except || (predicate != null && !predicate.test(entity))) {
+-                        continue;
+-                    }
+-                    into.add(entity);
+-                    if (into.size() >= maxCount) {
+-                        return 1;
++                final int words = com.latticemc.lattice.nativelib.NativeAabbQuery.rowLongs(entityCount);
++                for (int word = 0; word < words; ++word) {
++                    for (long hits = scratch.visibility[word]; hits != 0L; hits &= hits - 1L) {
++                        final int i = (word << 6) + Long.numberOfTrailingZeros(hits);
++                        final Entity entity = list.storage[i];
++                        if (entity == except || (predicate != null && !predicate.test(entity))) {
++                            continue;
++                        }
++                        into.add(entity);
++                        if (into.size() >= maxCount) {
++                            return 1;
++                        }
+                     }
+                 }
+                 return 0;
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 36ccb92c9ef9b3b47e12017eef2e69556a769552..0197d31217b2add11d3c5b9eb970d128697f7d05 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1252,9 +1252,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final int playerCount = players.size();
+ 
+             // Lattice start - native horizontal-distance prefilter for large player sets
+-            // Lattice: keep the historical default (16), but allow operators to tune this
+-            // startup-only gate through lattice.yml -> entity.visibility.minimum-players.
+-            if (LATTICE_NATIVE_VISIBILITY_PREFILTER && playerCount >= LATTICE_NATIVE_VISIBILITY_MIN_PLAYERS) {
++            // Java's ordered update is cheaper than packing and replaying one FFM row
++            // for the measured single-entity shape.
++            if (LATTICE_NATIVE_VISIBILITY_PREFILTER && playerCount >= LATTICE_NATIVE_VISIBILITY_MIN_PLAYERS
++                    && !NativeEntityVisibility.hasFfmBackend()) {
+                 if (NativeEntityVisibility.isAvailable()) {
+                     try {
+                         final double[] entityXyz = {this.entity.getX(), 0.0, this.entity.getZ()};

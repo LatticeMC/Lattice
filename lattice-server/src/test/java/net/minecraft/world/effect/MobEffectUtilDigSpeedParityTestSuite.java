@@ -54,6 +54,18 @@ class MobEffectUtilDigSpeedParityTestSuite {
     }
 
     @Test
+    void tolerantEntityWithEffectPresentButInstanceMissingDoesNotThrow() {
+        LivingEntity entity = mock(LivingEntity.class);
+        when(entity.hasEffect(MobEffects.HASTE)).thenReturn(true);
+
+        assertEquals(0, MobEffectUtil.getDigSpeedAmplification(entity));
+
+        verify(entity, times(1)).getEffect(MobEffects.HASTE);
+        verify(entity, times(1)).getEffect(MobEffects.CONDUIT_POWER);
+        verify(entity, never()).hasEffect(MobEffects.HASTE);
+    }
+
+    @Test
     void acceptsOnlyConduitPower() {
         LivingEntity entity = mock(LivingEntity.class);
         MobEffectInstance conduit = mock(MobEffectInstance.class);

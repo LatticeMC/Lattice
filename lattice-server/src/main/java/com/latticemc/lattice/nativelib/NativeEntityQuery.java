@@ -262,9 +262,8 @@ public final class NativeEntityQuery {
     }
 
     static boolean preferFfm(int entityCount, boolean sortByDistance, int maxResults, int outputCapacity) {
-        // Larger reusable output arrays increase native scratch even when the populated prefix is unchanged.
         return sortByDistance && entityCount >= FFM_SORTED_MIN_CANDIDATES && entityCount <= FFM_SORTED_MAX_CANDIDATES
-                && outputCapacity == entityCount && (maxResults == 0 || maxResults >= entityCount);
+                && outputCapacity >= entityCount && (maxResults == 0 || maxResults >= entityCount);
     }
 
     interface ForeignQuery {

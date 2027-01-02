@@ -10,6 +10,11 @@
 
 include(CTest)
 
+# Windows 下的独立测试和基准程序随构建即可运行，避免依赖 PATH 中的其他 MinGW 版本。
+if(MINGW)
+    add_link_options(-static)
+endif()
+
 # Helper: declare a single-file doctest binary.
 #
 #   lattice_add_test(NAME      <name>
@@ -297,6 +302,15 @@ lattice_add_test(pathfinder
              ${_pathfinder_simd_srcs}
              ${_pathfinder_avx512_srcs}
              ${CMAKE_SOURCE_DIR}/src/core/cpu/detect.cpp)
+
+# Includes the real JNI translation unit; only its service/core dependencies
+# are replaced by test stubs. No JVM or production DLL is linked.
+lattice_add_test(pathfinder_jni_boundary
+    SOURCES test_pathfinder_jni_boundary.cpp)
+target_include_directories(lattice_test_pathfinder_jni_boundary PRIVATE ${JNI_INCLUDE_DIRS})
+if(NOT MSVC)
+    target_compile_options(lattice_test_pathfinder_jni_boundary PRIVATE -fexceptions)
+endif()
 
 lattice_add_test(spawn_filter
     SOURCES  test_spawn_filter.cpp

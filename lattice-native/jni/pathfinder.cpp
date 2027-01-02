@@ -1,28 +1,58 @@
 #include <jni.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
-#include <memory>
-#include <mutex>
-#include <unordered_map>
+#include <new>
+#include <stdexcept>
 
 #include "jni_helper.hpp"
+#include "lattice/pathfinder_service.h"
 #include "world/entity/pathfinder.hpp"
 
 namespace pf = lattice::world::entity;
+namespace service = lattice::pathfinder_service;
 
 namespace {
 
 constexpr jint kPathfinderAbiVersion = 12;
-constexpr int kResultHeaderInts = 3;
-/// Bound on the shared invalidation log. A thread that falls further behind than
-/// this degrades to a full mirror clear, which is what every invalidation used to
-/// do unconditionally.
-constexpr std::size_t kMaxInvalidationLog = 4096;
+
+// Called only after releasing every successful pin.
+void throw_pathfinder_pin_oom(JNIEnv* env, const char* message) noexcept {
+    if (!env->ExceptionCheck()) lattice::jni::throw_oom(env, message);
+}
+
+// Called from a catch handler, after all JNI array access has been released.
+void translate_pathfinder_exception(JNIEnv* env) noexcept {
+    if (env->ExceptionCheck()) return;
+    try {
+        throw;
+    } catch (const std::bad_alloc& error) {
+        lattice::jni::throw_oom(env, error.what());
+    } catch (const std::overflow_error& error) {
+        lattice::jni::throw_illegal_arg(env, error.what());
+    } catch (const std::invalid_argument& error) {
+        lattice::jni::throw_illegal_arg(env, error.what());
+    } catch (const std::exception& error) {
+        lattice::jni::throw_illegal_state(env, error.what());
+    } catch (...) {
+        lattice::jni::throw_illegal_state(env, "lattice pathfinder: unknown native exception");
+    }
+}
+
+template <typename Cleanup>
+class ScopedArrayRelease {
+public:
+    explicit ScopedArrayRelease(Cleanup& cleanup) noexcept : cleanup_(cleanup) {}
+    ~ScopedArrayRelease() noexcept { cleanup_(); }
+
+    ScopedArrayRelease(const ScopedArrayRelease&) = delete;
+    ScopedArrayRelease& operator=(const ScopedArrayRelease&) = delete;
+
+private:
+    Cleanup& cleanup_;
+};
 
 [[nodiscard]] bool checked_positive_product(jint first, jint second, jint third,
                                             std::int64_t& result) noexcept {
@@ -60,142 +90,6 @@ constexpr std::size_t kMaxInvalidationLog = 4096;
     return required <= env->GetArrayLength(output);
 }
 
-/// Shared, per-world log of invalidated section keys.
-///
-/// The mirror is `thread_local`, so an invalidating thread cannot reach another
-/// thread's copy directly. Previously each invalidation bumped a single per-world
-/// generation and every reader responded by clearing *all* of its sections: one
-/// block update anywhere in the world discarded the entire mirror, which on a live
-/// server (farms, redstone, mob-placed blocks) keeps the hit rate near zero.
-///
-/// Now each invalidation appends the affected section key. A reader replays only
-/// the entries it has not seen and erases just those sections.
-struct MirrorInvalidationLog {
-    std::mutex mutex;
-    bool retired = false;
-    /// Generation of the entry that would be at `keys.front()`.
-    std::uint64_t base_generation = 0;
-    std::deque<std::uint64_t> keys;
-
-    [[nodiscard]] std::uint64_t generation() const noexcept {
-        return base_generation + keys.size();
-    }
-};
-
-struct ThreadStateMirror {
-    pf::PathfinderStateMirror mirror{};
-    std::shared_ptr<MirrorInvalidationLog> log{};
-    std::uint64_t generation = 0;
-};
-
-std::mutex g_state_mirror_mutex;
-std::unordered_map<std::int64_t, std::shared_ptr<MirrorInvalidationLog>> g_state_mirror_logs;
-std::int64_t g_next_world_generation = 1;
-std::atomic<std::uint64_t> g_mirror_retire_count{0};
-std::atomic<std::uint64_t> g_mirror_reject_count{0};
-std::atomic<std::uint64_t> g_mirror_clear_count{0};
-thread_local ThreadStateMirror g_state_mirror{};
-thread_local bool g_legacy_refresh_for_benchmark = false;
-
-std::shared_ptr<MirrorInvalidationLog> state_mirror_log(std::int64_t world_key) {
-    std::lock_guard lock(g_state_mirror_mutex);
-    const auto it = g_state_mirror_logs.find(world_key);
-    return it == g_state_mirror_logs.end() ? nullptr : it->second;
-}
-
-void clear_thread_state_mirror() {
-    pf::PathfinderStateMirror{}.sections.swap(g_state_mirror.mirror.sections);
-    g_state_mirror.mirror.world_key = 0;
-    g_state_mirror.log.reset();
-    g_state_mirror.generation = 0;
-    g_mirror_clear_count.fetch_add(1, std::memory_order_relaxed);
-}
-
-void clear_retired_thread_state_mirror() {
-    if (!g_state_mirror.log) return;
-    bool retired;
-    {
-        std::lock_guard lock(g_state_mirror.log->mutex);
-        retired = g_state_mirror.log->retired;
-    }
-    if (retired) clear_thread_state_mirror();
-}
-
-/// Replay ea360e7 refresh for registered, active benchmark worlds only.
-bool refresh_state_mirror_legacy_for_benchmark(std::int64_t world_key) {
-    if (g_state_mirror.mirror.world_key != world_key || !g_state_mirror.log) {
-        g_state_mirror.log = state_mirror_log(world_key);
-        if (!g_state_mirror.log) return false;
-    }
-    if (g_state_mirror.mirror.world_key != world_key) {
-        g_state_mirror.mirror.world_key = world_key;
-        g_state_mirror.mirror.sections.clear();
-        std::lock_guard lock(g_state_mirror.log->mutex);
-        g_state_mirror.generation = g_state_mirror.log->generation();
-        return true;
-    }
-    std::lock_guard lock(g_state_mirror.log->mutex);
-    const MirrorInvalidationLog& log = *g_state_mirror.log;
-    const std::uint64_t current = log.generation();
-    if (g_state_mirror.generation == current) return true;
-    if (g_state_mirror.generation < log.base_generation) {
-        g_state_mirror.mirror.sections.clear();
-        g_state_mirror.generation = current;
-        return true;
-    }
-    for (std::size_t i = static_cast<std::size_t>(g_state_mirror.generation - log.base_generation);
-            i < log.keys.size(); ++i) {
-        g_state_mirror.mirror.sections.erase(log.keys[i]);
-    }
-    g_state_mirror.generation = current;
-    return true;
-}
-
-/// Admission is checked before pinning arrays. Retire may let an admitted call finish.
-bool refresh_state_mirror(std::int64_t world_key) {
-    if (g_legacy_refresh_for_benchmark) return refresh_state_mirror_legacy_for_benchmark(world_key);
-    if (g_state_mirror.mirror.world_key != world_key || !g_state_mirror.log) {
-        clear_retired_thread_state_mirror();
-        auto log = state_mirror_log(world_key);
-        if (!log) {
-            g_mirror_reject_count.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        clear_thread_state_mirror();
-        g_state_mirror.log = std::move(log);
-        g_state_mirror.mirror.world_key = world_key;
-    }
-    std::unique_lock lock(g_state_mirror.log->mutex);
-    const MirrorInvalidationLog& log = *g_state_mirror.log;
-    if (log.retired) {
-        lock.unlock();
-        clear_thread_state_mirror();
-        g_mirror_reject_count.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    const std::uint64_t current = log.generation();
-    if (g_state_mirror.generation == current) return true;
-    if (g_state_mirror.generation < log.base_generation) {
-        // Fell off the back of the log: no way to know which sections changed.
-        g_state_mirror.mirror.sections.clear();
-        g_state_mirror.generation = current;
-        return true;
-    }
-    for (std::size_t i = static_cast<std::size_t>(g_state_mirror.generation - log.base_generation);
-            i < log.keys.size(); ++i) {
-        g_state_mirror.mirror.sections.erase(log.keys[i]);
-    }
-    g_state_mirror.generation = current;
-    return true;
-}
-
-jlong encode_result(const pf::PathfinderOutput& output) {
-    const std::uint64_t length = static_cast<std::uint64_t>(output.path_length);
-    const std::uint64_t reached = output.reached_target ? 1ULL : 0ULL;
-    const std::uint64_t target = static_cast<std::uint32_t>(output.target_index);
-    return static_cast<jlong>((target << 33) | (reached << 32) | length);
-}
-
 } // namespace
 
 extern "C" {
@@ -214,8 +108,10 @@ Java_com_latticemc_lattice_nativelib_PathfinderOptimizationBenchmark_nativeSelec
 
 JNIEXPORT void JNICALL
 Java_com_latticemc_lattice_nativelib_PathfinderOptimizationBenchmark_nativeSelectLifecycle(
-        JNIEnv*, jclass, jboolean legacy) {
-    g_legacy_refresh_for_benchmark = legacy != JNI_FALSE;
+        JNIEnv* env, jclass, jboolean legacy) try {
+    service::legacy_refresh_for_benchmark(legacy != JNI_FALSE);
+} catch (...) {
+    translate_pathfinder_exception(env);
 }
 
 JNIEXPORT jint JNICALL
@@ -226,55 +122,33 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeAbiVersion(
 
 JNIEXPORT jlong JNICALL
 Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeCreateMirrorWorld(
-        JNIEnv* env, jclass /*cls*/) {
-    std::lock_guard lock(g_state_mirror_mutex);
-    if (g_next_world_generation == 0) {
-        lattice::jni::throw_illegal_arg(env, "lattice pathfinder: world generation exhausted");
-        return 0;
-    }
-    const auto generation = g_next_world_generation;
-    g_state_mirror_logs.emplace(generation, std::make_shared<MirrorInvalidationLog>());
-    g_next_world_generation = generation == std::numeric_limits<std::int64_t>::max()
-        ? 0 : generation + 1;
-    return generation;
+        JNIEnv* env, jclass /*cls*/) try {
+    return service::create_world();
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return 0;
 }
 
 JNIEXPORT void JNICALL
 Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeRetireMirrorWorld(
-        JNIEnv* /*env*/, jclass /*cls*/, jlong worldKey) {
-    std::lock_guard registry_lock(g_state_mirror_mutex);
-    const auto it = g_state_mirror_logs.find(worldKey);
-    if (it == g_state_mirror_logs.end()) return;
-    {
-        std::lock_guard log_lock(it->second->mutex);
-        it->second->retired = true;
-        it->second->keys.clear();
-    }
-    g_state_mirror_logs.erase(it);
-    g_mirror_retire_count.fetch_add(1, std::memory_order_relaxed);
+        JNIEnv* env, jclass /*cls*/, jlong worldKey) try {
+    service::retire_world(worldKey);
+} catch (...) {
+    translate_pathfinder_exception(env);
 }
 
 JNIEXPORT jlongArray JNICALL
 Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeMirrorLifecycleDiagnostics(
-        JNIEnv* env, jclass /*cls*/) {
-    clear_retired_thread_state_mirror();
+        JNIEnv* env, jclass /*cls*/) try {
+    const auto diagnostics = service::diagnostics();
     std::array<jlong, 7> values{};
-    {
-        std::lock_guard lock(g_state_mirror_mutex);
-        values[0] = static_cast<jlong>(g_state_mirror_logs.size());
-    }
-    values[1] = static_cast<jlong>(g_state_mirror.mirror.sections.size());
-    values[2] = values[1] * static_cast<jlong>(sizeof(pf::PathfinderStateMirrorSection));
-    if (g_state_mirror.log) {
-        std::lock_guard lock(g_state_mirror.log->mutex);
-        values[3] = static_cast<jlong>(g_state_mirror.log->keys.size());
-    }
-    values[4] = static_cast<jlong>(g_mirror_retire_count.load(std::memory_order_relaxed));
-    values[5] = static_cast<jlong>(g_mirror_reject_count.load(std::memory_order_relaxed));
-    values[6] = static_cast<jlong>(g_mirror_clear_count.load(std::memory_order_relaxed));
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = diagnostics[i];
     jlongArray result = env->NewLongArray(static_cast<jsize>(values.size()));
     if (result) env->SetLongArrayRegion(result, 0, static_cast<jsize>(values.size()), values.data());
     return result;
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return nullptr;
 }
 
 JNIEXPORT void JNICALL
@@ -349,7 +223,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
         jboolean canWalkOverFences, jboolean mobsIgnoreRails,
         jboolean canFloat, jboolean isAmphibious,
         jint levelMinY,
-        jintArray jOutPath) {
+        jintArray jOutPath) try {
     if (!jPathTypes || !jTargetX || !jTargetY || !jTargetZ || !jPathfindingMalus || !jOutPath) {
         lattice::jni::throw_illegal_arg(env, "lattice pathfinder: null array");
         return 0L;
@@ -396,20 +270,20 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
 
     jbyte* pathTypes = env->GetByteArrayElements(jPathTypes, nullptr);
     if (!pathTypes) {
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin path types");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin path types");
         return 0L;
     }
     jint* targetX = env->GetIntArrayElements(jTargetX, nullptr);
     if (!targetX) {
         env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin target x");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin target x");
         return 0L;
     }
     jint* targetY = env->GetIntArrayElements(jTargetY, nullptr);
     if (!targetY) {
         env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
         env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin target y");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin target y");
         return 0L;
     }
     jint* targetZ = env->GetIntArrayElements(jTargetZ, nullptr);
@@ -417,7 +291,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
         env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
         env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
         env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin target z");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin target z");
         return 0L;
     }
     jfloat* malus = env->GetFloatArrayElements(jPathfindingMalus, nullptr);
@@ -426,7 +300,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
         env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
         env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
         env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin malus");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin malus");
         return 0L;
     }
 
@@ -441,7 +315,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
             env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
             env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
             env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-            lattice::jni::throw_oom(env, "lattice pathfinder: pin floor levels");
+            throw_pathfinder_pin_oom(env, "lattice pathfinder: pin floor levels");
             return 0L;
         }
     }
@@ -454,9 +328,21 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
         env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
         env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
         env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin output");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin output");
         return 0L;
     }
+
+    jint outputMode = JNI_ABORT;
+    auto release_arrays = [&]() noexcept {
+        env->ReleaseIntArrayElements(jOutPath, out, outputMode);
+        if (floorLevels) env->ReleaseFloatArrayElements(jFloorLevels, floorLevels, JNI_ABORT);
+        env->ReleaseFloatArrayElements(jPathfindingMalus, malus, JNI_ABORT);
+        env->ReleaseIntArrayElements(jTargetZ, targetZ, JNI_ABORT);
+        env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
+        env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
+        env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
+    };
+    ScopedArrayRelease release{release_arrays};
 
     pf::PathfinderInputs inputs{};
     inputs.path_types = reinterpret_cast<const std::int8_t*>(pathTypes);
@@ -492,27 +378,12 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPath(
     inputs.is_amphibious = isAmphibious != JNI_FALSE;
     inputs.level_min_y = levelMinY;
 
-    pf::PathfinderOutput output{};
-    output.coords = reinterpret_cast<int*>(out + kResultHeaderInts);
-    output.capacity_nodes = maxVisitedNodes;
-
-    thread_local pf::PathfinderScratch scratch{};
-    const bool ok = pf::find_path_into(inputs, output, scratch);
-
-    env->ReleaseIntArrayElements(jOutPath, out, 0);
-    if (floorLevels) env->ReleaseFloatArrayElements(jFloorLevels, floorLevels, JNI_ABORT);
-    env->ReleaseFloatArrayElements(jPathfindingMalus, malus, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetZ, targetZ, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
-    env->ReleaseByteArrayElements(jPathTypes, pathTypes, JNI_ABORT);
-
-    if (!ok) return 0L;
-
-    const std::uint64_t length = static_cast<std::uint64_t>(output.path_length);
-    const std::uint64_t reached = output.reached_target ? 1ULL : 0ULL;
-    const std::uint64_t target = static_cast<std::uint32_t>(output.target_index);
-    return static_cast<jlong>((target << 33) | (reached << 32) | length);
+    const auto header = service::search_flat(inputs, reinterpret_cast<int*>(out));
+    outputMode = 0;
+    return header;
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return 0L;
 }
 
 JNIEXPORT jlong JNICALL
@@ -535,7 +406,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateSna
         jboolean canWalkOverFences, jboolean mobsIgnoreRails,
         jboolean canFloat, jboolean isAmphibious, jint levelMinY,
         jlong worldKey, jboolean legacyOrder,
-        jintArray jOutPath) {
+        jintArray jOutPath) try {
     if (!jStateCells || !jDescriptorPathTypes || !jDescriptorFloorHeights
             || !jTargetX || !jTargetY || !jTargetZ || !jPathfindingMalus || !jOutPath) {
         lattice::jni::throw_illegal_arg(env, "lattice pathfinder: null state snapshot array");
@@ -576,7 +447,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateSna
         return 0L;
     }
 
-    if (!refresh_state_mirror(worldKey)) return 0L;
+    if (!service::refresh(worldKey)) return 0L;
     jint* stateCells = nullptr;
     jbyte* descriptorPathTypes = nullptr;
     jfloat* descriptorFloorHeights = nullptr;
@@ -585,7 +456,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateSna
     jint* targetZ = nullptr;
     jfloat* malus = nullptr;
     jint* out = nullptr;
-    auto release_inputs = [&]() {
+    auto release_inputs = [&]() noexcept {
         if (malus) env->ReleaseFloatArrayElements(jPathfindingMalus, malus, JNI_ABORT);
         if (targetZ) env->ReleaseIntArrayElements(jTargetZ, targetZ, JNI_ABORT);
         if (targetY) env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
@@ -594,20 +465,34 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateSna
         if (descriptorPathTypes) env->ReleaseByteArrayElements(jDescriptorPathTypes, descriptorPathTypes, JNI_ABORT);
         if (stateCells) env->ReleaseIntArrayElements(jStateCells, stateCells, JNI_ABORT);
     };
-    stateCells = env->GetIntArrayElements(jStateCells, nullptr);
-    descriptorPathTypes = env->GetByteArrayElements(jDescriptorPathTypes, nullptr);
-    descriptorFloorHeights = env->GetFloatArrayElements(jDescriptorFloorHeights, nullptr);
-    targetX = env->GetIntArrayElements(jTargetX, nullptr);
-    targetY = env->GetIntArrayElements(jTargetY, nullptr);
-    targetZ = env->GetIntArrayElements(jTargetZ, nullptr);
-    malus = env->GetFloatArrayElements(jPathfindingMalus, nullptr);
-    out = env->GetIntArrayElements(jOutPath, nullptr);
-    if (!stateCells || !descriptorPathTypes || !descriptorFloorHeights || !targetX || !targetY || !targetZ || !malus || !out) {
-        if (out) env->ReleaseIntArrayElements(jOutPath, out, JNI_ABORT);
+    auto pin_failed = [&]() noexcept -> jlong {
         release_inputs();
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin state snapshot");
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin state snapshot");
         return 0L;
-    }
+    };
+    stateCells = env->GetIntArrayElements(jStateCells, nullptr);
+    if (!stateCells) return pin_failed();
+    descriptorPathTypes = env->GetByteArrayElements(jDescriptorPathTypes, nullptr);
+    if (!descriptorPathTypes) return pin_failed();
+    descriptorFloorHeights = env->GetFloatArrayElements(jDescriptorFloorHeights, nullptr);
+    if (!descriptorFloorHeights) return pin_failed();
+    targetX = env->GetIntArrayElements(jTargetX, nullptr);
+    if (!targetX) return pin_failed();
+    targetY = env->GetIntArrayElements(jTargetY, nullptr);
+    if (!targetY) return pin_failed();
+    targetZ = env->GetIntArrayElements(jTargetZ, nullptr);
+    if (!targetZ) return pin_failed();
+    malus = env->GetFloatArrayElements(jPathfindingMalus, nullptr);
+    if (!malus) return pin_failed();
+    out = env->GetIntArrayElements(jOutPath, nullptr);
+    if (!out) return pin_failed();
+
+    jint outputMode = JNI_ABORT;
+    auto release_arrays = [&]() noexcept {
+        env->ReleaseIntArrayElements(jOutPath, out, outputMode);
+        release_inputs();
+    };
+    ScopedArrayRelease release{release_arrays};
 
     pf::PathfinderInputs inputs{};
     inputs.region_min_x = regionMinX;
@@ -655,20 +540,13 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateSna
     snapshot.size_y = stateSizeY;
     snapshot.size_z = stateSizeZ;
 
-    pf::PathfinderOutput output{};
-    output.coords = reinterpret_cast<int*>(out + kResultHeaderInts);
-    output.capacity_nodes = maxVisitedNodes;
-    thread_local pf::PathfinderScratch scratch{};
-    const bool ok = legacyOrder == JNI_TRUE
-        ? (pf::store_pathfinder_state_snapshot(g_state_mirror.mirror, worldKey, snapshot),
-           pf::find_path_from_state_snapshot_into(inputs, snapshot, output, scratch))
-        : pf::find_path_from_state_snapshot_and_store_into(
-            g_state_mirror.mirror, worldKey, inputs, snapshot, output, scratch);
-
-    env->ReleaseIntArrayElements(jOutPath, out, 0);
-    release_inputs();
-    if (!ok) return 0L;
-    return encode_result(output);
+    const auto header = service::search_snapshot(worldKey, inputs, snapshot,
+            legacyOrder == JNI_TRUE, reinterpret_cast<int*>(out));
+    outputMode = 0;
+    return header;
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return 0L;
 }
 
 JNIEXPORT jlong JNICALL
@@ -686,7 +564,7 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateMir
         jint mobBlockX, jint mobBlockY, jint mobBlockZ,
         jboolean canWalkOverFences, jboolean mobsIgnoreRails,
         jboolean canFloat, jboolean isAmphibious, jint levelMinY,
-        jintArray jOutPath) {
+        jintArray jOutPath) try {
     if (!jTargetX || !jTargetY || !jTargetZ || !jPathfindingMalus || !jOutPath) {
         lattice::jni::throw_illegal_arg(env, "lattice pathfinder: null state mirror array");
         return 0L;
@@ -710,25 +588,44 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateMir
         return 0L;
     }
 
-    if (!refresh_state_mirror(worldKey)) return 0L;
+    if (!service::refresh(worldKey)) return 0L;
     const jsize malusCount = env->GetArrayLength(jPathfindingMalus);
-    jint* targetX = env->GetIntArrayElements(jTargetX, nullptr);
-    jint* targetY = env->GetIntArrayElements(jTargetY, nullptr);
-    jint* targetZ = env->GetIntArrayElements(jTargetZ, nullptr);
-    jfloat* malus = env->GetFloatArrayElements(jPathfindingMalus, nullptr);
-    // This is a short, JVM-free region: use Critical access only for the large,
-    // reusable output buffer, where an ordinary JNI access may copy every slot.
-    // Nothing between acquisition and release may call back into JNI.
-    jint* out = static_cast<jint*>(env->GetPrimitiveArrayCritical(jOutPath, nullptr));
-    if (!targetX || !targetY || !targetZ || !malus || !out) {
-        if (out) env->ReleasePrimitiveArrayCritical(jOutPath, out, JNI_ABORT);
+    jint* targetX = nullptr;
+    jint* targetY = nullptr;
+    jint* targetZ = nullptr;
+    jfloat* malus = nullptr;
+    auto release_inputs = [&]() noexcept {
         if (malus) env->ReleaseFloatArrayElements(jPathfindingMalus, malus, JNI_ABORT);
         if (targetZ) env->ReleaseIntArrayElements(jTargetZ, targetZ, JNI_ABORT);
         if (targetY) env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
         if (targetX) env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
-        lattice::jni::throw_oom(env, "lattice pathfinder: pin state mirror");
+    };
+    auto pin_failed = [&]() noexcept -> jlong {
+        release_inputs();
+        throw_pathfinder_pin_oom(env, "lattice pathfinder: pin state mirror");
         return 0L;
-    }
+    };
+    targetX = env->GetIntArrayElements(jTargetX, nullptr);
+    if (!targetX) return pin_failed();
+    targetY = env->GetIntArrayElements(jTargetY, nullptr);
+    if (!targetY) return pin_failed();
+    targetZ = env->GetIntArrayElements(jTargetZ, nullptr);
+    if (!targetZ) return pin_failed();
+    malus = env->GetFloatArrayElements(jPathfindingMalus, nullptr);
+    if (!malus) return pin_failed();
+    // This is a short, JVM-free region: use Critical access only for the large,
+    // reusable output buffer, where an ordinary JNI access may copy every slot.
+    // Nothing between acquisition and release may call back into JNI.
+    jint* out = static_cast<jint*>(env->GetPrimitiveArrayCritical(jOutPath, nullptr));
+    if (!out) return pin_failed();
+
+    jint outputMode = JNI_ABORT;
+    auto release_arrays = [&]() noexcept {
+        // Leave the critical region before any other JNI operation or exception translation.
+        env->ReleasePrimitiveArrayCritical(jOutPath, out, outputMode);
+        release_inputs();
+    };
+    ScopedArrayRelease release{release_arrays};
 
     pf::PathfinderInputs inputs{};
     inputs.region_min_x = regionMinX;
@@ -764,53 +661,32 @@ Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeFindPathFromStateMir
     inputs.is_amphibious = isAmphibious != JNI_FALSE;
     inputs.level_min_y = levelMinY;
 
-    pf::PathfinderOutput output{};
-    output.coords = reinterpret_cast<int*>(out + kResultHeaderInts);
-    output.capacity_nodes = maxVisitedNodes;
-    thread_local pf::PathfinderScratch scratch{};
-    const bool ok = pf::find_path_from_state_mirror_into(inputs, g_state_mirror.mirror, worldKey, output, scratch);
-    out[0] = static_cast<jint>(scratch.nodes.size());
-
-    env->ReleasePrimitiveArrayCritical(jOutPath, out, 0);
-    env->ReleaseFloatArrayElements(jPathfindingMalus, malus, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetZ, targetZ, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetY, targetY, JNI_ABORT);
-    env->ReleaseIntArrayElements(jTargetX, targetX, JNI_ABORT);
-    return ok ? encode_result(output) : 0L;
+    const auto header = service::search_mirror(worldKey, inputs, reinterpret_cast<int*>(out));
+    outputMode = 0;
+    return header;
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return 0L;
 }
 
 JNIEXPORT void JNICALL
 Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeInvalidateStateMirror(
-        JNIEnv* /*env*/, jclass /*cls*/, jlong worldKey, jint x, jint y, jint z) {
-    const auto log = state_mirror_log(worldKey);
-    if (!log) {
-        g_mirror_reject_count.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const std::uint64_t key = pf::pathfinder_mirror_section_key(x, y, z);
-    std::lock_guard lock(log->mutex);
-    if (log->retired) {
-        g_mirror_reject_count.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    // Every invalidation must append, even a repeat of the most recent key: a
-    // reader may have consumed the previous entry and already re-uploaded that
-    // section, so collapsing duplicates would leave it holding stale cells.
-    log->keys.push_back(key);
-    while (log->keys.size() > kMaxInvalidationLog) {
-        log->keys.pop_front();
-        ++log->base_generation;
-    }
+        JNIEnv* env, jclass /*cls*/, jlong worldKey, jint x, jint y, jint z) try {
+    service::invalidate(worldKey, x, y, z);
+} catch (...) {
+    translate_pathfinder_exception(env);
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_latticemc_lattice_nativelib_NativePathfinder_nativeStateMirrorCovers(
-        JNIEnv* /*env*/, jclass /*cls*/, jlong worldKey,
+        JNIEnv* env, jclass /*cls*/, jlong worldKey,
         jint minX, jint minY, jint minZ,
-        jint sizeX, jint sizeY, jint sizeZ) {
-    if (!refresh_state_mirror(worldKey)) return JNI_FALSE;
-    return pf::state_mirror_covers(g_state_mirror.mirror, worldKey, minX, minY, minZ, sizeX, sizeY, sizeZ)
+        jint sizeX, jint sizeY, jint sizeZ) try {
+    return service::covers(worldKey, minX, minY, minZ, sizeX, sizeY, sizeZ)
         ? JNI_TRUE : JNI_FALSE;
+} catch (...) {
+    translate_pathfinder_exception(env);
+    return JNI_FALSE;
 }
 
 } // extern "C"

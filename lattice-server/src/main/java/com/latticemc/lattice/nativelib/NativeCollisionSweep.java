@@ -30,7 +30,8 @@ public final class NativeCollisionSweep {
             if (LatticeNative.VERIFY) {
                 double[] shadow = movement.clone();
                 javaAdjustMovementVanilla(moving, shadow, obstacles, obstacleCount);
-                nativeAdjustMovementVanilla(moving, movement, obstacles, obstacleCount);
+                adjustMovementNative(SweepKind.AOS, moving, movement, obstacles, obstacleCount,
+                        !usesNativeAxisOrder(movement));
                 if (!Arrays.equals(shadow, movement)) {
                     throw new AssertionError("lattice.verify: collision sweep mismatch"
                             + " jvm=" + Arrays.toString(shadow)
@@ -38,7 +39,8 @@ public final class NativeCollisionSweep {
                 }
                 return;
             }
-            nativeAdjustMovementVanilla(moving, movement, obstacles, obstacleCount);
+            adjustMovementNative(SweepKind.AOS, moving, movement, obstacles, obstacleCount,
+                    !usesNativeAxisOrder(movement));
             return;
         }
 
@@ -53,23 +55,12 @@ public final class NativeCollisionSweep {
                                         int obstacleCount) {
         if (desired == 0.0D) return 0.0D;
         if (obstacleCount == 0) return desired;
-        if (moving == null || moving.length < AABB_STRIDE) {
-            throw new IllegalArgumentException("moving array too short");
-        }
-        if (obstacleCount < 0) {
-            throw new IllegalArgumentException("negative count");
-        }
-        if (obstacleCount > Integer.MAX_VALUE / AABB_STRIDE) {
-            throw new IllegalArgumentException("obstacle count too large");
-        }
-        if (obstacleCount > 0 && (obstacles == null || obstacles.length < obstacleCount * AABB_STRIDE)) {
-            throw new IllegalArgumentException("obstacles array too short");
-        }
+        validateOffset(moving, obstacles, obstacleCount);
 
         if (LatticeNative.isLoaded()) {
             if (LatticeNative.VERIFY) {
                 double shadow = javaCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
-                double nativeResult = nativeCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+                double nativeResult = calcMaxOffsetNative(axis, moving, desired, obstacles, obstacleCount);
                 if (Double.compare(shadow, nativeResult) != 0) {
                     throw new AssertionError(
                             "lattice.verify: calcMaxOffset mismatch axis=" + axis
@@ -77,11 +68,46 @@ public final class NativeCollisionSweep {
                 }
                 return shadow;
             }
-            return nativeCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+            return calcMaxOffsetNative(axis, moving, desired, obstacles, obstacleCount);
         }
 
         LatticeNative.logFallbackOnce("collision_sweep", "native calcMaxOffset unavailable");
         return javaCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+    }
+
+    private static double calcMaxOffsetNative(int axis, double[] moving, double desired,
+                                              double[] obstacles, int obstacleCount) {
+        ForeignSweep foreign = Foreign.SWEEP;
+        if (foreign != null && foreign.isCalcMaxOffsetAvailable()) {
+            return foreign.calcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+        }
+        return nativeCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+    }
+
+    static boolean isFfmCalcMaxOffsetAvailable() {
+        if (!isAvailable()) return false;
+        ForeignSweep foreign = Foreign.SWEEP;
+        return foreign != null && foreign.isCalcMaxOffsetAvailable();
+    }
+
+    static double calcMaxOffsetJni(int axis, double[] moving, double desired,
+                                   double[] obstacles, int obstacleCount) {
+        if (desired == 0.0D) return 0.0D;
+        if (obstacleCount == 0) return desired;
+        validateOffset(moving, obstacles, obstacleCount);
+        return nativeCalcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
+    }
+
+    static double calcMaxOffsetFfm(int axis, double[] moving, double desired,
+                                   double[] obstacles, int obstacleCount) {
+        if (desired == 0.0D) return 0.0D;
+        if (obstacleCount == 0) return desired;
+        validateOffset(moving, obstacles, obstacleCount);
+        ForeignSweep foreign = LatticeNative.isLoaded() ? Foreign.SWEEP : null;
+        if (foreign == null || !foreign.isCalcMaxOffsetAvailable()) {
+            throw new IllegalStateException("FFM calcMaxOffset is unavailable");
+        }
+        return foreign.calcMaxOffset(axis, moving, desired, obstacles, obstacleCount);
     }
 
     public static double javaCalcMaxOffset(int axis,
@@ -134,7 +160,7 @@ public final class NativeCollisionSweep {
                                                       boolean yzxOrder) {
         validate(moving, movement, obstacles, obstacleCount);
         if (obstacleCount > 0 && LatticeNative.isLoaded()) {
-            nativeAdjustMovementSoa(moving, movement, obstacles, obstacleCount, yzxOrder);
+            adjustMovementNative(SweepKind.SOA, moving, movement, obstacles, obstacleCount, yzxOrder);
             return;
         }
         if (obstacleCount > 0) throw new IllegalStateException("Native collision sweep is unavailable");
@@ -147,7 +173,64 @@ public final class NativeCollisionSweep {
         if (!LatticeNative.isLoaded()) {
             throw new IllegalStateException("Native collision sweep is unavailable");
         }
-        return nativeAdjustMovementGather(moving, movement, obstacles, obstacleCount, yzxOrder);
+        return adjustMovementNative(SweepKind.GATHER, moving, movement, obstacles, obstacleCount, yzxOrder);
+    }
+
+    static boolean isFfmSweepAvailable(SweepKind kind) {
+        return isAvailable() && foreignSweep(kind) != null;
+    }
+
+    static boolean adjustMovementJni(SweepKind kind, double[] moving, double[] movement,
+                                     double[] obstacles, int obstacleCount, boolean yzxOrder) {
+        validate(moving, movement, obstacles, obstacleCount);
+        return adjustMovementJniValidated(kind, moving, movement, obstacles, obstacleCount, yzxOrder);
+    }
+
+    static boolean adjustMovementFfm(SweepKind kind, double[] moving, double[] movement,
+                                     double[] obstacles, int obstacleCount, boolean yzxOrder) {
+        validate(moving, movement, obstacles, obstacleCount);
+        if (usesJniAliasing(kind, movement, obstacles, obstacleCount, yzxOrder)) {
+            throw new IllegalArgumentException("Aliased YXZ AoS movement and obstacles require JNI");
+        }
+        ForeignSweep foreign = LatticeNative.isLoaded() ? foreignSweep(kind) : null;
+        if (foreign == null) {
+            throw new IllegalStateException("FFM collision sweep is unavailable for " + kind);
+        }
+        return foreign.adjustMovement(kind, moving, movement, obstacles, obstacleCount, yzxOrder);
+    }
+
+    private static boolean adjustMovementNative(SweepKind kind, double[] moving, double[] movement,
+                                                double[] obstacles, int obstacleCount, boolean yzxOrder) {
+        if (!usesJniAliasing(kind, movement, obstacles, obstacleCount, yzxOrder)) {
+            ForeignSweep foreign = foreignSweep(kind);
+            if (foreign != null) {
+                return foreign.adjustMovement(kind, moving, movement, obstacles, obstacleCount, yzxOrder);
+            }
+        }
+        return adjustMovementJniValidated(kind, moving, movement, obstacles, obstacleCount, yzxOrder);
+    }
+
+    private static boolean usesJniAliasing(SweepKind kind, double[] movement, double[] obstacles,
+                                           int obstacleCount, boolean yzxOrder) {
+        // YXZ AoS JNI may expose writes to movement as later obstacle reads when the arrays are shared.
+        return kind == SweepKind.AOS && !yzxOrder && obstacleCount > 0 && movement == obstacles;
+    }
+
+    private static ForeignSweep foreignSweep(SweepKind kind) {
+        ForeignSweep foreign = Foreign.SWEEP;
+        return foreign != null && foreign.isSweepAvailable(kind) ? foreign : null;
+    }
+
+    private static boolean adjustMovementJniValidated(SweepKind kind, double[] moving, double[] movement,
+                                                       double[] obstacles, int obstacleCount, boolean yzxOrder) {
+        switch (kind) {
+            case AOS -> nativeAdjustMovementOrdered(moving, movement, obstacles, obstacleCount, yzxOrder);
+            case SOA -> nativeAdjustMovementSoa(moving, movement, obstacles, obstacleCount, yzxOrder);
+            case GATHER -> {
+                return nativeAdjustMovementGather(moving, movement, obstacles, obstacleCount, yzxOrder);
+            }
+        }
+        return true;
     }
 
     private static double clampAxisEpsilon(int axis,
@@ -180,11 +263,12 @@ public final class NativeCollisionSweep {
         return desired;
     }
 
-    private static void nativeAdjustMovementVanilla(double[] moving,
+    private static void nativeAdjustMovementOrdered(double[] moving,
                                                     double[] movement,
                                                     double[] obstacles,
-                                                    int obstacleCount) {
-        if (usesNativeAxisOrder(movement)) {
+                                                    int obstacleCount,
+                                                    boolean yzxOrder) {
+        if (!yzxOrder) {
             nativeAdjustMovement(moving, movement, obstacles, obstacleCount);
             return;
         }
@@ -222,8 +306,12 @@ public final class NativeCollisionSweep {
                                                  double[] movement,
                                                  double[] obstacles,
                                                  int obstacleCount) {
-        javaAdjustMovement(moving, movement, obstacles, obstacleCount,
-                usesNativeAxisOrder(movement) ? AXIS_ORDER_YXZ : AXIS_ORDER_YZX);
+        javaAdjustMovement(moving, movement, obstacles, obstacleCount, !usesNativeAxisOrder(movement));
+    }
+
+    static void javaAdjustMovement(double[] moving, double[] movement, double[] obstacles,
+                                   int obstacleCount, boolean yzxOrder) {
+        javaAdjustMovement(moving, movement, obstacles, obstacleCount, yzxOrder ? AXIS_ORDER_YZX : AXIS_ORDER_YXZ);
     }
 
     public static void javaAdjustMovement(double[] moving,
@@ -306,6 +394,16 @@ public final class NativeCollisionSweep {
         return remapped;
     }
 
+    private static void validateOffset(double[] moving, double[] obstacles, int obstacleCount) {
+        if (moving == null || moving.length < AABB_STRIDE) {
+            throw new IllegalArgumentException("moving array too short");
+        }
+        if (obstacleCount < 0) {
+            throw new IllegalArgumentException("negative count");
+        }
+        validateObstacleStorage(obstacles, obstacleCount);
+    }
+
     private static void validate(double[] moving,
                                  double[] movement,
                                  double[] obstacles,
@@ -319,12 +417,34 @@ public final class NativeCollisionSweep {
         if (obstacleCount < 0) {
             throw new IllegalArgumentException("negative obstacle count");
         }
-        if (obstacleCount > Integer.MAX_VALUE / AABB_STRIDE) {
+        validateObstacleStorage(obstacles, obstacleCount);
+    }
+
+    private static void validateObstacleStorage(double[] obstacles, int obstacleCount) {
+        long values = (long) obstacleCount * AABB_STRIDE;
+        if (values > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("obstacle count too large");
         }
-        if (obstacleCount > 0 && (obstacles == null || obstacles.length < obstacleCount * AABB_STRIDE)) {
+        if (values > 0 && (obstacles == null || obstacles.length < values)) {
             throw new IllegalArgumentException("obstacles array too short");
         }
+    }
+
+    enum SweepKind { AOS, SOA, GATHER }
+
+    interface ForeignSweep {
+        boolean isCalcMaxOffsetAvailable();
+
+        double calcMaxOffset(int axis, double[] moving, double desired, double[] obstacles, int obstacleCount);
+
+        boolean isSweepAvailable(SweepKind kind);
+
+        boolean adjustMovement(SweepKind kind, double[] moving, double[] movement,
+                               double[] obstacles, int obstacleCount, boolean yzxOrder);
+    }
+
+    private static final class Foreign {
+        private static final ForeignSweep SWEEP = EntityForeign.load(ForeignSweep.class, "CollisionFfm");
     }
 
     private static native void nativeAdjustMovement(

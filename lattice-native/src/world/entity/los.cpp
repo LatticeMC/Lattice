@@ -28,7 +28,16 @@ constexpr double kCollisionEpsilon = 1.0e-7;
 }
 
 [[nodiscard]] bool has_valid_region(const LosInputs& inputs) noexcept {
-    return inputs.solid_mask && inputs.region_size_x > 0 && inputs.region_size_y > 0 && inputs.region_size_z > 0;
+    const auto fits_axis = [](int min, int size) {
+        return size > 0 && min > std::numeric_limits<int>::min() &&
+               static_cast<std::int64_t>(min) + size <= std::numeric_limits<int>::max();
+    };
+    return inputs.solid_mask &&
+           fits_axis(inputs.region_min_x, inputs.region_size_x) &&
+           fits_axis(inputs.region_min_y, inputs.region_size_y) &&
+           fits_axis(inputs.region_min_z, inputs.region_size_z) &&
+           static_cast<std::int64_t>(inputs.region_size_x) + inputs.region_size_y + inputs.region_size_z + 1 <=
+                   std::numeric_limits<int>::max();
 }
 
 } // namespace
@@ -62,13 +71,20 @@ LosResult check_line_of_sight(const LosInputs& inputs, std::size_t index) noexce
     const double to_y_adj = to_y - adj_y;
     const double to_z_adj = to_z - adj_z;
 
-    int curr_x = floor_to_int(from_x_adj);
-    int curr_y = floor_to_int(from_y_adj);
-    int curr_z = floor_to_int(from_z_adj);
-
     const double diff_x = to_x_adj - from_x_adj;
     const double diff_y = to_y_adj - from_y_adj;
     const double diff_z = to_z_adj - from_z_adj;
+    // Reject before floor-to-int or cursor arithmetic. Both JNI and C ABI callers
+    // use this kernel, including heap-borrowing critical FFM calls.
+    if (!std::isfinite(diff_x) || !std::isfinite(diff_y) || !std::isfinite(diff_z) ||
+        !(from_x_adj >= inputs.region_min_x && from_x_adj < inputs.region_min_x + inputs.region_size_x) ||
+        !(from_y_adj >= inputs.region_min_y && from_y_adj < inputs.region_min_y + inputs.region_size_y) ||
+        !(from_z_adj >= inputs.region_min_z && from_z_adj < inputs.region_min_z + inputs.region_size_z)) {
+        return result;
+    }
+    int curr_x = floor_to_int(from_x_adj);
+    int curr_y = floor_to_int(from_y_adj);
+    int curr_z = floor_to_int(from_z_adj);
     const int dx = signum_int(diff_x);
     const int dy = signum_int(diff_y);
     const int dz = signum_int(diff_z);
@@ -81,6 +97,10 @@ LosResult check_line_of_sight(const LosInputs& inputs, std::size_t index) noexce
     double norm_curr_x = norm_diff_x * (diff_x > 0.0 ? (1.0 - frac(from_x_adj)) : frac(from_x_adj));
     double norm_curr_y = norm_diff_y * (diff_y > 0.0 ? (1.0 - frac(from_y_adj)) : frac(from_y_adj));
     double norm_curr_z = norm_diff_z * (diff_z > 0.0 ? (1.0 - frac(from_z_adj)) : frac(from_z_adj));
+    // Infinity can mean no plane crossing on this axis; only NaN is unproven.
+    if (std::isnan(norm_curr_x) || std::isnan(norm_curr_y) || std::isnan(norm_curr_z)) {
+        return result;
+    }
 
     // Keep the flattened mask cursor alongside the integer DDA coordinates.
     // The previous implementation recomputed three multiplies and two adds

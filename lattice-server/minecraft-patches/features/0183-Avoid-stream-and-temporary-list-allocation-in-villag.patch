@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 6 Dec 2026 16:50:00 +0800
+Subject: [PATCH] Avoid stream and temporary list allocation in villager AI
+
+Adapt the loops in Leaf 1.21.11-174 (3727fcc). Preserve the Lattice
+section traversal order for equal-distance candidates.
+
+diff --git a/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java b/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
+index 0cc29707460745ec4dee2a83a2123389370d1326..203ac4c2a985a084f88f4998db4a046b1cc4fd1a 100644
+--- a/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
++++ b/net/minecraft/world/entity/ai/behavior/BehaviorUtils.java
+@@ -1,6 +1,5 @@
+ package net.minecraft.world.entity.ai.behavior;
+ 
+-import java.util.Comparator;
+ import java.util.Optional;
+ import java.util.UUID;
+ import java.util.function.Predicate;
+@@ -99,11 +98,22 @@ public class BehaviorUtils {
+     }
+ 
+     public static SectionPos findSectionClosestToVillage(ServerLevel level, SectionPos sectionPos, int radius) {
+-        int i = level.sectionsToVillage(sectionPos);
+-        return SectionPos.cube(sectionPos, radius)
+-            .filter(pos -> level.sectionsToVillage(pos) < i)
+-            .min(Comparator.comparingInt(level::sectionsToVillage))
+-            .orElse(sectionPos);
++        SectionPos closest = sectionPos;
++        int closestDistance = level.sectionsToVillage(sectionPos);
++        // Keep the encounter order of SectionPos.cube for tied distances.
++        for (int z = sectionPos.getZ() - radius; z <= sectionPos.getZ() + radius; ++z) {
++            for (int y = sectionPos.getY() - radius; y <= sectionPos.getY() + radius; ++y) {
++                for (int x = sectionPos.getX() - radius; x <= sectionPos.getX() + radius; ++x) {
++                    SectionPos candidate = SectionPos.of(x, y, z);
++                    int distance = level.sectionsToVillage(candidate);
++                    if (distance < closestDistance) {
++                        closest = candidate;
++                        closestDistance = distance;
++                    }
++                }
++            }
++        }
++        return closest;
+     }
+ 
+     public static boolean isWithinAttackRange(Mob mob, LivingEntity target, int cooldown) {
+diff --git a/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+index 65bc49ae3cafd2a57e40ee4eab59a95b02bb4107..83b52c3513d9971b8c2c3e9606b92d0a6438dbd4 100644
+--- a/net/minecraft/world/entity/ai/behavior/GateBehavior.java
++++ b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+@@ -73,10 +73,25 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+             }
+         }
+         // Paper end - Perf: Remove streams from hot code
+-        if (this.behaviors.stream().noneMatch(behavior -> behavior.getStatus() == Behavior.Status.RUNNING)) {
+-            this.doStop(level, entity, gameTime);
++        // tryAdvance retains the post-callback modification check of the original stream.
++        var scan = this.behaviors.entries.spliterator();
++        var check = new RunningCheck();
++        while (scan.tryAdvance(check)) {
++            if (check.running) {
++                return;
++            }
+         }
++        this.doStop(level, entity, gameTime);
+     }
++
++    private static final class RunningCheck implements Consumer<ShufflingList.WeightedEntry<? extends BehaviorControl<?>>> {
++        private boolean running;
++
++        @Override
++        public void accept(ShufflingList.WeightedEntry<? extends BehaviorControl<?>> entry) {
++            this.running = entry.getData().getStatus() == Behavior.Status.RUNNING;
++        }
++    }
+ 
+     @Override
+     public final void doStop(ServerLevel level, E entity, long gameTime) {
+diff --git a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
+index f6be2538c7396e26c9b449ee14a156e716c46d86..442cd40b0080eb8e29053e3ed620fea137d0ac1c 100644
+--- a/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
++++ b/net/minecraft/world/entity/ai/behavior/YieldJobSite.java
+@@ -2,6 +2,7 @@ package net.minecraft.world.entity.ai.behavior;
+ 
+ import java.util.List;
+ import java.util.Optional;
++import java.util.function.Consumer;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.GlobalPos;
+ import net.minecraft.core.Holder;
+@@ -13,6 +14,7 @@ import net.minecraft.world.entity.ai.village.poi.PoiType;
+ import net.minecraft.world.entity.npc.villager.Villager;
+ import net.minecraft.world.entity.npc.villager.VillagerProfession;
+ import net.minecraft.world.level.pathfinder.Path;
++import org.jspecify.annotations.Nullable;
+ 
+ public class YieldJobSite {
+     public static BehaviorControl<Villager> create(float speedModifier) {
+@@ -37,23 +39,23 @@ public class YieldJobSite {
+                             if (type.isEmpty()) {
+                                 return true;
+                             } else {
+-                                instance.<List<LivingEntity>>get(nearestLivingEntities)
+-                                    .stream()
+-                                    .filter(nearEntity -> nearEntity instanceof Villager && nearEntity != villager)
+-                                    .map(nearEntity -> (Villager)nearEntity)
+-                                    .filter(LivingEntity::isAlive)
+-                                    .filter(nearVillager -> nearbyWantsJobsite(type.get(), nearVillager, blockPos))
+-                                    .findFirst()
+-                                    .ifPresent(nearVillager -> {
+-                                        walkTarget.erase();
+-                                        lookTarget.erase();
+-                                        potentialJobSite.erase();
+-                                        if (nearVillager.getBrain().getMemory(MemoryModuleType.JOB_SITE).isEmpty()) {
+-                                            BehaviorUtils.setWalkAndLookTargetMemories(nearVillager, blockPos, speedModifier, 1);
+-                                            nearVillager.getBrain().setMemory(MemoryModuleType.POTENTIAL_JOB_SITE, GlobalPos.of(level.dimension(), blockPos));
+-                                            level.debugSynchronizers().updatePoi(blockPos);
+-                                        }
+-                                    });
++                                var scan = instance.<List<LivingEntity>>get(nearestLivingEntities).spliterator();
++                                var candidate = new JobSiteCandidate(villager, type.get(), blockPos);
++                                while (scan.tryAdvance(candidate)) {
++                                    Villager nearVillager = candidate.selected;
++                                    if (nearVillager == null) {
++                                        continue;
++                                    }
++                                    walkTarget.erase();
++                                    lookTarget.erase();
++                                    potentialJobSite.erase();
++                                    if (nearVillager.getBrain().getMemory(MemoryModuleType.JOB_SITE).isEmpty()) {
++                                        BehaviorUtils.setWalkAndLookTargetMemories(nearVillager, blockPos, speedModifier, 1);
++                                        nearVillager.getBrain().setMemory(MemoryModuleType.POTENTIAL_JOB_SITE, GlobalPos.of(level.dimension(), blockPos));
++                                        level.debugSynchronizers().updatePoi(blockPos);
++                                    }
++                                    break;
++                                }
+                                 return true;
+                             }
+                         }
+@@ -62,6 +64,28 @@ public class YieldJobSite {
+         );
+     }
+ 
++    // The spliterator checks callback mutations before the caller erases any memories.
++    private static final class JobSiteCandidate implements Consumer<LivingEntity> {
++        private final Villager owner;
++        private final Holder<PoiType> type;
++        private final BlockPos pos;
++        private @Nullable Villager selected;
++
++        private JobSiteCandidate(Villager owner, Holder<PoiType> type, BlockPos pos) {
++            this.owner = owner;
++            this.type = type;
++            this.pos = pos;
++        }
++
++        @Override
++        public void accept(LivingEntity entity) {
++            if (entity instanceof Villager villager && villager != this.owner && villager.isAlive()
++                && nearbyWantsJobsite(this.type, villager, this.pos)) {
++                this.selected = villager;
++            }
++        }
++    }
++ 
+     private static boolean nearbyWantsJobsite(Holder<PoiType> poi, Villager villager, BlockPos pos) {
+         boolean isPresent = villager.getBrain().getMemory(MemoryModuleType.POTENTIAL_JOB_SITE).isPresent();
+         if (isPresent) {
+diff --git a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+index 8c12b839ac7109393f20e0d794ce10fcd71153a8..72b514c441c5c798f1412bcf42e5b39ab622d7ef 100644
+--- a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+@@ -42,19 +42,21 @@ public class PlayerSensor extends Sensor<LivingEntity> {
+         Brain<?> brain = entity.getBrain();
+         brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, list);
+ 
+-        List<Player> visiblePlayers = new java.util.ArrayList<>();
++        Player nearestVisible = null;
+         List<Player> attackablePlayers = new java.util.ArrayList<>();
+         for (Player player : list) {
+             if (!isEntityTargetable(level, entity, player)) {
+                 continue;
+             }
+-            visiblePlayers.add(player);
++            if (nearestVisible == null) {
++                nearestVisible = player;
++            }
+             if (isEntityAttackable(level, entity, player)) {
+                 attackablePlayers.add(player);
+             }
+         }
+ 
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, visiblePlayers.isEmpty() ? null : visiblePlayers.get(0));
++        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, nearestVisible);
+         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, attackablePlayers);
+         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, attackablePlayers.isEmpty() ? null : attackablePlayers.get(0));
+     }

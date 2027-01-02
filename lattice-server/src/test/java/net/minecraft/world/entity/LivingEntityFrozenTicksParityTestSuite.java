@@ -66,6 +66,19 @@ class LivingEntityFrozenTicksParityTestSuite {
         verify(inSnow, never()).setTicksFrozen(anyInt());
     }
 
+    @Test
+    void powderSnowWithoutFreezeCapabilityStillThaws() throws ReflectiveOperationException {
+        LivingEntity entity = entityWithFrozenTicks(40);
+        entity.isInPowderSnow = true;
+        when(entity.canFreeze()).thenReturn(false);
+
+        entity.aiStep();
+
+        verify(entity).setTicksFrozen(38);
+        verify(entity).removeFrost();
+        verify(entity).tryAddFrost();
+    }
+
     private static LivingEntity entityWithFrozenTicks(int ticks) throws ReflectiveOperationException {
         LivingEntity entity = mock(LivingEntity.class);
         when(entity.level()).thenReturn(mock(ServerLevel.class));

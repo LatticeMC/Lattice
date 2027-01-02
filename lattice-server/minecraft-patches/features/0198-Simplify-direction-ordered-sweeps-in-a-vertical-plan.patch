@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0800
+Subject: [PATCH] Simplify direction-ordered sweeps in a vertical plane
+
+Skip axis selection and the fixed horizontal loop for single-row boxes.
+Keep the DDA steps and the same callback and deduplication at each position.
+
+diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
+index 8f852256a40922d6c0b97ae0257169578b06b54b..e18e1b6c2a1bae1ef77ad60fea497a8027b6bf61 100644
+--- a/net/minecraft/world/level/BlockGetter.java
++++ b/net/minecraft/world/level/BlockGetter.java
+@@ -237,6 +237,52 @@ public interface BlockGetter extends LevelHeightAccessor {
+         }
+     }
+ 
++    private static boolean visitDirectedPlane(
++        int startX, int startY, int startZ, int xSpan, int ySpan, int zSpan, Vec3 direction, LongSet visited,
++        BlockGetter.BlockStepVisitor visitor, int step, boolean visitBeforeDeduplication
++    ) {
++        int xStep = xSpan == 0 ? 0 : (direction.x >= 0.0 ? 1 : -1);
++        int yStep = direction.y >= 0.0 ? 1 : -1;
++        int zStep = zSpan == 0 ? 0 : (direction.z >= 0.0 ? 1 : -1);
++        int horizontalSpan = Math.max(xSpan, zSpan);
++        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
++        for (int yIndex = 0; ; yIndex++) {
++            int y = startY + yStep * yIndex;
++            for (int index = 0; ; index++) {
++                cursor.set(startX + xStep * index, y, startZ + zStep * index);
++                if (!visitDirectedPosition(cursor, visited, visitor, step, visitBeforeDeduplication)) {
++                    return false;
++                }
++
++                if (index >= horizontalSpan) {
++                    break;
++                }
++            }
++
++            if (yIndex >= ySpan) {
++                break;
++            }
++        }
++
++        return true;
++    }
++
++    private static boolean visitDirectedPosition(
++        BlockPos.MutableBlockPos cursor, LongSet visited, BlockGetter.BlockStepVisitor visitor, int step, boolean visitBeforeDeduplication
++    ) {
++        if (!visitBeforeDeduplication) {
++            return !visited.add(cursor.asLong()) || visitor.visit(cursor, step);
++        }
++
++        if (!visitor.visit(cursor, step)) {
++            return false;
++        }
++
++        // The first box records the cursor after the callback, which may mutate it.
++        visited.add(cursor.asLong());
++        return true;
++    }
++
+     private static boolean visitDirectedBox(
+         AABB bounds, Vec3 direction, LongSet visited, BlockGetter.BlockStepVisitor visitor, int step, boolean visitBeforeDeduplication
+     ) {
+@@ -263,6 +309,15 @@ public interface BlockGetter extends LevelHeightAccessor {
+         int startX = direction.x >= 0.0 ? minX : maxX;
+         int startY = direction.y >= 0.0 ? minY : maxY;
+         int startZ = direction.z >= 0.0 ? minZ : maxZ;
++        int xSpan = maxX - minX;
++        int ySpan = maxY - minY;
++        int zSpan = maxZ - minZ;
++
++        // In a vertical plane, Y stays outermost and only one horizontal axis can advance.
++        // A Vec3 subclass may override get(Axis), so preserve its original traversal.
++        if ((xSpan == 0 || zSpan == 0) && direction.getClass() == Vec3.class) {
++            return visitDirectedPlane(startX, startY, startZ, xSpan, ySpan, zSpan, direction, visited, visitor, step, visitBeforeDeduplication);
++        }
+ 
+         List<Direction.Axis> axes = Direction.axisStepOrder(direction);
+         Direction.Axis middleAxis = axes.get(1);
+@@ -273,9 +328,6 @@ public interface BlockGetter extends LevelHeightAccessor {
+         boolean xIsInner = innerAxis == Direction.Axis.X;
+         int middleStart = xIsInner ? startZ : startX;
+         int innerStart = xIsInner ? startX : startZ;
+-        int xSpan = maxX - minX;
+-        int ySpan = maxY - minY;
+-        int zSpan = maxZ - minZ;
+         int middleSpan = xIsInner ? zSpan : xSpan;
+         int innerSpan = xIsInner ? xSpan : zSpan;
+ 
+@@ -288,14 +340,7 @@ public interface BlockGetter extends LevelHeightAccessor {
+                 for (int innerIndex = 0; ; innerIndex++) {
+                     int inner = innerStart + innerStep * innerIndex;
+                     cursor.set(xIsInner ? inner : middle, y, xIsInner ? middle : inner);
+-                    if (visitBeforeDeduplication) {
+-                        if (!visitor.visit(cursor, step)) {
+-                            return false;
+-                        }
+-
+-                        // The first box records the cursor after the callback, which may mutate it.
+-                        visited.add(cursor.asLong());
+-                    } else if (visited.add(cursor.asLong()) && !visitor.visit(cursor, step)) {
++                    if (!visitDirectedPosition(cursor, visited, visitor, step, visitBeforeDeduplication)) {
+                         return false;
+                     }
+ 

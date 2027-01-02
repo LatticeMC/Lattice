@@ -22,6 +22,13 @@ public final class NativeAabbQuery {
         return LatticeNative.isLoaded();
     }
 
+    /** Reports the enabled module's FFM capability once the native library is loaded. */
+    public static boolean hasFfmBackend() {
+        if (!ENABLED || !LatticeNative.isLoaded()) return false;
+        ForeignScan scan = Foreign.SCAN;
+        return scan != null && scan.isAvailable();
+    }
+
     public static void scan(double[] queryAabbs, int queryCount,
                             double[] entityAabbs, int entityCount,
                             long[] visibility) {
@@ -51,44 +58,96 @@ public final class NativeAabbQuery {
     private static void scanInternal(double[] queryAabbs, int queryCount,
                                      double[] entityAabbs, int entityCount, int entityStride,
                                      long[] visibility, boolean entitiesSoa) {
+        int needed = validateOutput(queryCount, entityCount, entityStride, visibility);
+        if (!LatticeNative.isLoaded()) {
+            if (needed == 0) return;
+            LatticeNative.logFallbackOnce("aabb_query", "native entity AABB scan unavailable");
+            javaScan(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa);
+            return;
+        }
+
+        validateInputs(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, entitiesSoa);
+        long[] shadow = null;
+        if (LatticeNative.VERIFY) {
+            shadow = new long[needed];
+            javaScan(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, shadow, entitiesSoa);
+        }
+        scanNative(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa, needed);
+        if (shadow != null && !Arrays.equals(shadow, 0, needed, visibility, 0, needed)) {
+            int firstDiff = -1;
+            for (int i = 0; i < needed; ++i) {
+                if (shadow[i] != visibility[i]) {
+                    firstDiff = i;
+                    break;
+                }
+            }
+            throw new AssertionError(
+                    "lattice.verify: aabb-intersect mismatch at long " + firstDiff
+                            + " jvm=0x" + (firstDiff >= 0 ? Long.toHexString(shadow[firstDiff]) : "?")
+                            + " native=0x" + (firstDiff >= 0 ? Long.toHexString(visibility[firstDiff]) : "?"));
+        }
+    }
+
+    private static void scanNative(double[] queryAabbs, int queryCount,
+                                   double[] entityAabbs, int entityCount, int entityStride,
+                                   long[] visibility, boolean entitiesSoa, int needed) {
+        if (!tryFfmScanValidated(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa, needed)) {
+            nativeScanIntersect(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa);
+        }
+    }
+
+    static boolean tryFfmScan(double[] queryAabbs, int queryCount,
+                              double[] entityAabbs, int entityCount, int entityStride,
+                              long[] visibility, boolean entitiesSoa) {
+        int needed = validateOutput(queryCount, entityCount, entityStride, visibility);
+        if (!LatticeNative.isLoaded()) return false;
+        validateInputs(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, entitiesSoa);
+        return tryFfmScanValidated(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa, needed);
+    }
+
+    private static boolean tryFfmScanValidated(double[] queryAabbs, int queryCount,
+                                               double[] entityAabbs, int entityCount, int entityStride,
+                                               long[] visibility, boolean entitiesSoa, int needed) {
+        ForeignScan scan = Foreign.SCAN;
+        return scan != null && scan.tryScan(queryAabbs, queryCount, entityAabbs, entityCount, entityStride,
+                visibility, entitiesSoa, needed);
+    }
+
+    static int validateScan(double[] queryAabbs, int queryCount,
+                            double[] entityAabbs, int entityCount, int entityStride,
+                            long[] visibility, boolean entitiesSoa) {
+        int needed = validateOutput(queryCount, entityCount, entityStride, visibility);
+        validateInputs(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, entitiesSoa);
+        return needed;
+    }
+
+    private static int validateOutput(int queryCount, int entityCount, int entityStride, long[] visibility) {
         if (visibility == null) throw new IllegalArgumentException("null visibility");
         if (queryCount < 0 || entityCount < 0 || entityStride < entityCount) {
             throw new IllegalArgumentException("negative count");
         }
-        int row = rowLongs(entityCount);
-        int needed = queryCount * row;
+        long needed = (long) queryCount * rowLongs(entityCount);
         if (visibility.length < needed) {
             throw new IllegalArgumentException("visibility array too short");
         }
+        return (int) needed;
+    }
 
-        if (LatticeNative.isLoaded()) {
-            if (LatticeNative.VERIFY) {
-                long[] shadow = new long[needed];
-                if (entitiesSoa) {
-                    javaScanSoa(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, shadow);
-                } else {
-                    javaScan(queryAabbs, queryCount, entityAabbs, entityCount, shadow);
-                }
-                nativeScanIntersect(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa);
-                if (!Arrays.equals(shadow, 0, needed, visibility, 0, needed)) {
-                    int firstDiff = -1;
-                    for (int i = 0; i < needed; ++i) {
-                        if (shadow[i] != visibility[i]) {
-                            firstDiff = i;
-                            break;
-                        }
-                    }
-                    throw new AssertionError(
-                            "lattice.verify: aabb-intersect mismatch at long " + firstDiff
-                                    + " jvm=0x" + (firstDiff >= 0 ? Long.toHexString(shadow[firstDiff]) : "?")
-                                    + " native=0x" + (firstDiff >= 0 ? Long.toHexString(visibility[firstDiff]) : "?"));
-                }
-                return;
-            }
-            nativeScanIntersect(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility, entitiesSoa);
-            return;
+    private static void validateInputs(double[] queryAabbs, int queryCount,
+                                       double[] entityAabbs, int entityCount, int entityStride,
+                                       boolean entitiesSoa) {
+        if (queryCount > 0 && (queryAabbs == null || queryAabbs.length < (long) queryCount * AABB_STRIDE)) {
+            throw new IllegalArgumentException("lattice aabb: queries too short");
         }
-        LatticeNative.logFallbackOnce("aabb_query", "native entity AABB scan unavailable");
+        int entityStorageCount = entitiesSoa ? entityStride : entityCount;
+        if (entityCount > 0 && (entityAabbs == null || entityAabbs.length < (long) entityStorageCount * AABB_STRIDE)) {
+            throw new IllegalArgumentException("lattice aabb: entities too short");
+        }
+    }
+
+    static void javaScan(double[] queryAabbs, int queryCount,
+                         double[] entityAabbs, int entityCount, int entityStride,
+                         long[] visibility, boolean entitiesSoa) {
         if (entitiesSoa) {
             javaScanSoa(queryAabbs, queryCount, entityAabbs, entityCount, entityStride, visibility);
         } else {
@@ -164,7 +223,20 @@ public final class NativeAabbQuery {
         }
     }
 
-    private static native void nativeScanIntersect(
+    interface ForeignScan {
+        boolean isAvailable();
+
+        boolean tryScan(double[] queryAabbs, int queryCount,
+                        double[] entityAabbs, int entityCount, int entityStride,
+                        long[] visibility, boolean entitiesSoa, int visibilityLongs);
+    }
+
+    private static final class Foreign {
+        private static final ForeignScan SCAN = EntityForeign.load(ForeignScan.class, "AabbFfm");
+    }
+
+    // Direct JNI for same-package benchmarks. Check caller buffers with validateScan first.
+    static native void nativeScanIntersect(
             double[] queryAabbs, int queryCount,
             double[] entityAabbs, int entityCount, int entityStride,
             long[] visibility, boolean entitiesSoa);

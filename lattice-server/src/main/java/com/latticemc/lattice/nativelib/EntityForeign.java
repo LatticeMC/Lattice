@@ -18,6 +18,10 @@ final class EntityForeign {
         if (!LatticeNative.isEntityFfmAllowed()) {
             return null;
         }
+        return loadBinding(type, implementation);
+    }
+
+    static <T> T loadBinding(Class<T> type, String implementation) {
         try {
             return Class.forName(EntityForeign.class.getPackageName() + "." + implementation)
                 .asSubclass(type).getDeclaredConstructor().newInstance();

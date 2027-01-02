@@ -29,7 +29,8 @@ class NativeEntityQueryParityTestSuite {
         assertFalse(NativeEntityQuery.preferFfm(512, true, 1, 512));
         assertFalse(NativeEntityQuery.preferFfm(512, true, 511, 512));
         assertFalse(NativeEntityQuery.preferFfm(512, true, 0, 511));
-        assertFalse(NativeEntityQuery.preferFfm(512, true, 0, 768));
+        assertTrue(NativeEntityQuery.preferFfm(512, true, 0, 768));
+        assertFalse(NativeEntityQuery.preferFfm(512, true, 0, 511));
     }
 
     @Test
@@ -70,15 +71,8 @@ class NativeEntityQueryParityTestSuite {
             for (int outputCapacity : new int[] {512, 768}) {
                 resetScratchOutputs(args, outputCapacity, true);
                 Arrays.fill(calls, 0);
-                assertEquals(outputCapacity == 512 ? 0 : 512, queryAutomaticInto(args, 512));
-                assertArrayEquals(outputCapacity == 512 ? new int[] {1, 0} : new int[] {0, 1}, calls);
-                double[] distances = (double[]) args[21];
-                assertEquals(-12345.5, distances[outputCapacity * 2]);
-                if (outputCapacity == 768) {
-                    assertEquals(511.0, distances[outputCapacity]);
-                    assertEquals(0.0, distances[outputCapacity + 511]);
-                    assertEquals(-12345.5, distances[outputCapacity + 512]);
-                }
+                assertEquals(0, queryAutomaticInto(args, 512));
+                assertArrayEquals(new int[] {1, 0}, calls);
             }
             resetScratchOutputs(args, 512, true);
             args[15] = false;

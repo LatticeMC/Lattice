@@ -11,9 +11,11 @@ import static org.mockito.Mockito.when;
 
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.redstone.Orientation;
 import net.minecraft.world.level.block.state.BlockState;
 import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.block.data.CraftBlockData;
@@ -123,6 +125,32 @@ class NeighborUpdaterListenerParityTestSuite {
 
         verify(pluginManager).callEvent(any(BlockPhysicsEvent.class));
         verify(state).handleNeighborChanged(level, TARGET, neighborBlock, null, false);
+    }
+
+    @Test
+    void observedPhysicsEventForwardsOrientationAndPistonFlagUnchanged() {
+        HandlerList handlers = mock(HandlerList.class);
+        ServerLevel level = mock(ServerLevel.class);
+        BlockState state = mock(BlockState.class);
+        Block neighborBlock = mock(Block.class);
+        CraftServer craftServer = mock(CraftServer.class);
+        PluginManager pluginManager = mock(PluginManager.class);
+        when(handlers.getRegisteredListeners()).thenReturn(new RegisteredListener[]{mock(RegisteredListener.class)});
+        when(level.getCraftServer()).thenReturn(craftServer);
+        when(craftServer.getPluginManager()).thenReturn(pluginManager);
+
+        try (
+            MockedStatic<BlockPhysicsEvent> blockPhysicsEvent = mockStatic(BlockPhysicsEvent.class);
+            MockedStatic<CraftBlockData> blockData = mockStatic(CraftBlockData.class)
+        ) {
+            blockPhysicsEvent.when(BlockPhysicsEvent::getHandlerList).thenReturn(handlers);
+            blockData.when(() -> CraftBlockData.fromData(state)).thenReturn(mock(CraftBlockData.class));
+
+            NeighborUpdater.executeUpdate(level, state, TARGET, neighborBlock, Orientation.of(Direction.UP, Direction.NORTH, Orientation.SideBias.LEFT), true, SOURCE);
+        }
+
+        verify(pluginManager).callEvent(any(BlockPhysicsEvent.class));
+        verify(state).handleNeighborChanged(level, TARGET, neighborBlock, Orientation.of(Direction.UP, Direction.NORTH, Orientation.SideBias.LEFT), true);
     }
 
     @Test

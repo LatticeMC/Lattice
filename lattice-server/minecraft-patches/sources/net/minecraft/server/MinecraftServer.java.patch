@@ -1,6 +1,6 @@
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
-@@ -1199,6 +_,6 @@
+@@ -1199,7 +_,7 @@
          profiler.popPush("moonrise:run_all_chunk");
          // Paper start - rewrite chunk system
          for (final ServerLevel world : this.getAllLevels()) {
@@ -8,3 +8,4 @@
 +            profiler.push(() -> world + " " + world.dimension().identifier()); // keep same formatting from regular tick, see tickChildren
  
              // note: legacy tasks may expect a distance manager update
+             profiler.push("moonrise:distance_manager_update");

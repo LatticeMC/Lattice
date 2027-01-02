@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 6 Dec 2026 17:52:00 +0800
+Subject: [PATCH] Avoid wrapping memory reads in POI competitor scans
+
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index ff52b29852d03b5ed0301a2e74f4b15fe6073fda..9daaae1954f6d1ff1aae62143fb2c8f1b3f78712 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -60,6 +60,7 @@ public class Brain<E extends LivingEntity> {
+     private static final Map<?, ?>[] EMPTY_PRIORITY_GROUPS = new Map[0];
+     private static final BehaviorControlArraySet<?>[] EMPTY_BEHAVIOR_GROUPS = new BehaviorControlArraySet[0];
+     private final Reference2ReferenceOpenHashMap<MemoryModuleType<?>, Optional<? extends ExpirableValue<?>>> memories = new Reference2ReferenceOpenHashMap<>();
++    private @Nullable Optional<? extends ExpirableValue<?>> latticeJobSiteMemory;
+     // Lattice - Native brain eligibility: invalidate a snapshot after any memory write.
+     private long latticeMemoryVersion;
+     private boolean latticeMemoryMapEscaped;
+@@ -168,6 +169,7 @@ public class Brain<E extends LivingEntity> {
+             memoryValue.setMemoryInternal(this);
+         }
+ 
++        this.latticeJobSiteMemory = this.memories.get(MemoryModuleType.JOB_SITE);
+         this.memories.trim(); // Lattice - Leaf: optimized Brain collections
+     }
+ 
+@@ -186,6 +188,7 @@ public class Brain<E extends LivingEntity> {
+     public void clearMemories() {
+         if (BrainMemoryWriteCensus.isEnabled()) BrainMemoryWriteCensus.recordWrite(this);
+         this.memories.keySet().forEach(memoryModuleType -> this.memories.put((MemoryModuleType<?>)memoryModuleType, Optional.empty()));
++        this.latticeJobSiteMemory = this.memories.get(MemoryModuleType.JOB_SITE);
+         this.latticeMemoryVersion++;
+         this.latticeNativeEligibilityPlan = null;
+         this.behaviorPriorityGroups = (Map<Activity, Set<BehaviorControl<? super E>>>[]) EMPTY_PRIORITY_GROUPS;
+@@ -215,6 +218,9 @@ public class Brain<E extends LivingEntity> {
+                 this.eraseMemory(memoryType);
+             } else {
+                 this.memories.put(memoryType, memory);
++                if ((MemoryModuleType<?>) memoryType == MemoryModuleType.JOB_SITE) {
++                    this.latticeJobSiteMemory = memory;
++                }
+                 this.latticeMemoryVersion++;
+             }
+         }
+@@ -239,6 +245,21 @@ public class Brain<E extends LivingEntity> {
+         }
+     }
+ 
++    /** Reads a registered memory without a wrapper for the standard Brain implementation. */
++    @SuppressWarnings("unchecked")
++    public final <U> @Nullable U getMemoryValueOrNull(MemoryModuleType<U> type) {
++        if (this.getClass() != Brain.class) {
++            return this.getMemory(type).orElse(null);
++        }
++        Optional<? extends ExpirableValue<?>> optional = !this.latticeMemoryMapEscaped && (MemoryModuleType<?>) type == MemoryModuleType.JOB_SITE
++            ? this.latticeJobSiteMemory
++            : this.memories.get(type);
++        if (optional == null) {
++            throw new IllegalStateException("Unregistered memory fetched: " + type);
++        }
++        return optional.isEmpty() ? null : (U) optional.get().getValue();
++    }
++
+     public <U> @Nullable Optional<U> getMemoryInternal(MemoryModuleType<U> type) {
+         Optional<? extends ExpirableValue<?>> optional = this.memories.get(type);
+         return optional == null ? null : (Optional<U>) optional.map(ExpirableValue::getValue);
+@@ -471,6 +492,7 @@ public class Brain<E extends LivingEntity> {
+             }
+         }
+ 
++        brain.latticeJobSiteMemory = brain.memories.get(MemoryModuleType.JOB_SITE);
+         return brain;
+     }
+ 
+diff --git a/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java b/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java
+index d53147112a4e7f98130ca6189700d7525679336f..55711d47cff9b28b468a7cd770ef09487a1054cd 100644
+--- a/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java
++++ b/net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.java
+@@ -1,7 +1,6 @@
+ package net.minecraft.world.entity.ai.behavior;
+ 
+ import java.util.List;
+-import java.util.Optional;
+ import net.minecraft.core.GlobalPos;
+ import net.minecraft.core.Holder;
+ import net.minecraft.world.entity.LivingEntity;
+@@ -71,8 +70,8 @@ public class PoiCompetitorScan {
+     }
+ 
+     private static boolean competesForSameJobsite(GlobalPos jobSitePos, Holder<PoiType> poiType, Villager villager) {
+-        Optional<GlobalPos> memory = villager.getBrain().getMemory(MemoryModuleType.JOB_SITE);
+-        return memory.isPresent() && jobSitePos.equals(memory.get()) && hasMatchingProfession(poiType, villager.getVillagerData().profession());
++        GlobalPos memory = villager.getBrain().getMemoryValueOrNull(MemoryModuleType.JOB_SITE);
++        return memory != null && jobSitePos.equals(memory) && hasMatchingProfession(poiType, villager.getVillagerData().profession());
+     }
+ 
+     private static boolean hasMatchingProfession(Holder<PoiType> poiType, Holder<VillagerProfession> profession) {

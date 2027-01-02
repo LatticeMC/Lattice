@@ -56,6 +56,26 @@ class GameEventDispatcherListenerParityTestSuite {
     }
 
     @Test
+    void unobservedGameEventsStillUseVanillaNotificationRadius() {
+        HandlerList handlers = mock(HandlerList.class);
+        ServerLevel level = mock(ServerLevel.class);
+        when(handlers.getRegisteredListeners()).thenReturn(new RegisteredListener[0]);
+
+        try (
+            MockedStatic<GenericGameEvent> genericGameEvent = mockStatic(GenericGameEvent.class);
+            MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)
+        ) {
+            genericGameEvent.when(GenericGameEvent::getHandlerList).thenReturn(handlers);
+
+            new GameEventDispatcher(level).post(Holder.direct(new GameEvent(32)), POSITION, CONTEXT);
+
+            bukkit.verify(Bukkit::getPluginManager, never());
+        }
+
+        verify(level, times(25)).getChunkIfLoadedImmediately(anyInt(), anyInt());
+    }
+
+    @Test
     void observedGameEventRetainsPluginRadiusChangesForDispatch() {
         HandlerList handlers = mock(HandlerList.class);
         ServerLevel level = mock(ServerLevel.class);

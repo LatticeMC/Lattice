@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lattice <noreply@latticemc.com>
+Date: Sun, 8 Nov 2026 10:00:00 +0800
+Subject: [PATCH] perf: avoid NodeEvaluator computeIfAbsent lambda
+
+Use an explicit lookup and insert for the hot node cache path. This keeps
+the existing hash and node identity semantics without creating a lambda
+capture at each lookup.
+
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index 22e0df05a0b900b9421bec6af1d907bcf2082700..991b0b0b0a79c6349a2817a4a01a3214c326ed2b 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -42,7 +42,13 @@ public abstract class NodeEvaluator {
+     }
+ 
+     protected Node getNode(int x, int y, int z) {
+-        return this.nodes.computeIfAbsent(Node.createHash(x, y, z), key -> new Node(x, y, z));
++        int key = Node.createHash(x, y, z);
++        Node node = this.nodes.get(key);
++        if (node == null) {
++            node = new Node(x, y, z);
++            this.nodes.put(key, node);
++        }
++        return node;
+     }
+ 
+     public abstract Node getStart();

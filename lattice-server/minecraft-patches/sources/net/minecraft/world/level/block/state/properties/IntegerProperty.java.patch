@@ -1,6 +1,6 @@
 --- a/net/minecraft/world/level/block/state/properties/IntegerProperty.java
 +++ b/net/minecraft/world/level/block/state/properties/IntegerProperty.java
-@@ -14,9 +14,7 @@
+@@ -14,9 +_,7 @@
      @Override
      public final int moonrise$getIdFor(final Integer value) {
          final int val = value.intValue();

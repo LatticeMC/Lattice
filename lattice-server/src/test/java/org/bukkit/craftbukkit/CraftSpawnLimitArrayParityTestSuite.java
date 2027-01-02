@@ -14,8 +14,13 @@ import sun.misc.Unsafe;
 class CraftSpawnLimitArrayParityTestSuite {
     @Test
     void initialLimitArraysRepresentMissingCategoriesWithMinusOne() throws Exception {
-        assertEquals(-1, productionLimits(CraftServer.class)[SpawnCategory.MONSTER.ordinal()]);
-        assertEquals(-1, productionLimits(CraftWorld.class)[SpawnCategory.MONSTER.ordinal()]);
+        int[] serverLimits = productionLimits(CraftServer.class);
+        int[] worldLimits = productionLimits(CraftWorld.class);
+
+        assertEquals(SpawnCategory.values().length, serverLimits.length);
+        assertEquals(SpawnCategory.values().length, worldLimits.length);
+        assertEquals(-1, serverLimits[SpawnCategory.MONSTER.ordinal()]);
+        assertEquals(-1, worldLimits[SpawnCategory.MONSTER.ordinal()]);
     }
 
     @Test

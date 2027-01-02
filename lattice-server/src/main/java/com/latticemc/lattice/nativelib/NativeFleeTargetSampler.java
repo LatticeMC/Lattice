@@ -1,5 +1,10 @@
 package com.latticemc.lattice.nativelib;
 
+import static com.latticemc.lattice.nativelib.NativeApproachTargetSampler.CANDIDATE_STRIDE;
+import static com.latticemc.lattice.nativelib.NativeApproachTargetSampler.OBSTACLE_STRIDE;
+
+import com.latticemc.lattice.nativelib.NativeApproachTargetSampler.ForeignSamplers;
+
 public final class NativeFleeTargetSampler {
     private NativeFleeTargetSampler() {}
 
@@ -22,16 +27,23 @@ public final class NativeFleeTargetSampler {
         if (candidateCount < 0 || obstacleCount < 0) {
             throw new IllegalArgumentException("negative count");
         }
-        if (candidateCount > 0 && (candidateXyz == null || candidateXyz.length < candidateCount * 3)) {
+        if (candidateCount > 0 && (candidateXyz == null || candidateCount > candidateXyz.length / CANDIDATE_STRIDE)) {
             throw new IllegalArgumentException("candidate array too short");
         }
-        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleAabbs.length < obstacleCount * 6)) {
+        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleCount > obstacleAabbs.length / OBSTACLE_STRIDE)) {
             throw new IllegalArgumentException("obstacle array too short");
         }
 
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount)) {
             LatticeNative.ensureLoaded();
             if (LatticeNative.isLoaded()) {
+                ForeignSamplers foreign = NativeApproachTargetSampler.foreignSamplers();
+                FleeSampler sampler = foreign == null ? null : foreign.flee();
+                if (sampler != null) {
+                    return sampler.sample(candidateXyz, candidateCount,
+                            selfX, selfY, selfZ, threatX, threatY, threatZ,
+                            obstacleAabbs, obstacleCount, minClearance);
+                }
                 return nativeSampleFleeTarget(candidateXyz, candidateCount,
                         selfX, selfY, selfZ,
                         threatX, threatY, threatZ,
@@ -111,7 +123,15 @@ public final class NativeFleeTargetSampler {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    private static native int nativeSampleFleeTarget(
+    @FunctionalInterface
+    interface FleeSampler {
+        int sample(double[] candidateXyz, int candidateCount,
+                   double selfX, double selfY, double selfZ,
+                   double threatX, double threatY, double threatZ,
+                   double[] obstacleAabbs, int obstacleCount, double minClearance);
+    }
+
+    static native int nativeSampleFleeTarget(
             double[] candidateXyz,
             int candidateCount,
             double selfX,

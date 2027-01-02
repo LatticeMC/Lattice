@@ -5,7 +5,7 @@ Subject: [PATCH] perf: shrink entity AABB query cache footprint
 
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
-index 7e1f0d636fe48741131f9f6b700ca3908fc53a95..5a18a19809e0e547413a09d69c364e4b9a1b7633 100644
+index 8e8248917ab59cfbc20a9b4b67dccb5f5cf0f984..e6fa1cb232f79297c7e70ac4c01b1ec4161d89d9 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
 @@ -7,6 +7,7 @@ import ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity;
@@ -745,8 +745,7 @@ index 7e1f0d636fe48741131f9f6b700ca3908fc53a95..5a18a19809e0e547413a09d69c364e4b
      }
  
 -    private static final class SpatialBucket<E extends Entity> {
-+    private static final class LookupCache {
- 
+-
 -        private Entity[] storage = new Entity[4];
 -        private int size;
 -
@@ -774,7 +773,8 @@ index 7e1f0d636fe48741131f9f6b700ca3908fc53a95..5a18a19809e0e547413a09d69c364e4b
 -        E get(final int index) {
 -            return (E)this.storage[index];
 -        }
--
++    private static final class LookupCache {
+ 
 -        boolean isEmpty() {
 -            return this.size == 0;
 -        }
@@ -856,7 +856,7 @@ index 7e1f0d636fe48741131f9f6b700ca3908fc53a95..5a18a19809e0e547413a09d69c364e4b
              final NativeAabbScratchStack scratchStack = NATIVE_AABB_SCRATCH.get();
              final NativeAabbScratch scratch = scratchStack.acquire(entityCount);
 diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
-index 7efef0ecb08d14404e1b0783dc61dff934ac5e0c..ed06691e8f25bc159fadaa2b79c796c990e17108 100644
+index 5eb240a0b50c8cb571b771d4dc2bc7c3aff84de6..aa701d5ce5a7d2641f4c1793c5b5ec632a73ba3b 100644
 --- a/net/minecraft/world/entity/ai/Brain.java
 +++ b/net/minecraft/world/entity/ai/Brain.java
 @@ -669,9 +669,10 @@ public class Brain<E extends LivingEntity> {

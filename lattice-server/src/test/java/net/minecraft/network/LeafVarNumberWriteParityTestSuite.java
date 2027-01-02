@@ -82,10 +82,10 @@ class LeafVarNumberWriteParityTestSuite {
     }
 
     private static void assertVarIntMatchesReference(int value) {
-        for (boolean direct : new boolean[]{false, true}) {
+        for (int backend = 0; backend < 3; backend++) {
             for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
-                ByteBuf expected = buffer(direct, order);
-                ByteBuf actual = buffer(direct, order);
+                ByteBuf expected = buffer(backend, order);
+                ByteBuf actual = buffer(backend, order);
                 try {
                     writeReference(expected, value);
                     assertSame(actual, VarInt.write(actual, value));

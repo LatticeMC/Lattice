@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 15 Nov 2026 12:00:00 +0800
+Subject: [PATCH] Reduce sine and palette temporary memory
+
+Preserve the double/long sine indexing and first-encounter palette ordering.
+Packing scratch is bounded, reentrant and never owns returned palette/storage.
+
+diff --git a/net/minecraft/util/Mth.java b/net/minecraft/util/Mth.java
+index 10f22e51a1377144ed768188ffb81fa52985aaef..48b9472774377f7673012e9d9f5d9a0e99adc1a6 100644
+--- a/net/minecraft/util/Mth.java
++++ b/net/minecraft/util/Mth.java
+@@ -31,11 +31,7 @@ public class Mth {
+     private static final int SIN_MASK = 65535;
+     private static final int COS_OFFSET = 16384;
+     private static final double SIN_SCALE = 10430.378350470453;
+-    private static final float[] SIN = Util.make(new float[65536], floats -> {
+-        for (int i1 = 0; i1 < floats.length; i1++) {
+-            floats[i1] = (float)Math.sin(i1 / 10430.378350470453);
+-        }
+-    });
++    // Lattice: compact, raw-bit validated sine table lives in CompactSineLut.
+     private static final RandomSource RANDOM = RandomSource.createThreadSafe();
+     private static final int[] MULTIPLY_DE_BRUIJN_BIT_POSITION = new int[]{
+         0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8, 31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9
+@@ -48,11 +44,11 @@ public class Mth {
+     private static final double[] COS_TAB = new double[257];
+ 
+     public static float sin(double value) {
+-        return SIN[(int)((long)(value * 10430.378350470453) & 65535L)];
++        return com.latticemc.lattice.util.CompactSineLut.sin(value);
+     }
+ 
+     public static float cos(double value) {
+-        return SIN[(int)((long)(value * 10430.378350470453 + 16384.0) & 65535L)];
++        return com.latticemc.lattice.util.CompactSineLut.cos(value);
+     }
+ 
+     public static float sqrt(float value) {
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 0cc9baa5bcb808f068dc9626738e60b09f5ef383..3d3c075be1d0662b2adf7afab76cdfde5bd0c303 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -7,6 +7,7 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.ints.IntArraySet;
+ import it.unimi.dsi.fastutil.ints.IntSet;
++import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+ import java.util.Arrays;
+ import java.util.List;
+ import java.util.Optional;
+@@ -345,20 +346,27 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         try {
+             BitStorage bitStorage = this.data.storage;
+             Palette<T> palette = this.data.palette;
+-            HashMapPalette<T> hashMapPalette = new HashMapPalette<>(bitStorage.getBits());
+             int entryCount = strategy.entryCount();
+-            int[] ints = reencodeContents(bitStorage, palette, hashMapPalette);
+-            Configuration configurationForPaletteSize = strategy.getConfigurationForPaletteSize(hashMapPalette.getSize());
+-            int i = configurationForPaletteSize.bitsInStorage();
+-            Optional<LongStream> optional;
+-            if (i != 0) {
+-                SimpleBitStorage simpleBitStorage = new SimpleBitStorage(i, entryCount, ints);
+-                optional = Optional.of(Arrays.stream(simpleBitStorage.getRaw()));
+-            } else {
+-                optional = Optional.empty();
+-            }
++            ReencodeScratchStack scratchStack = REENCODE_SCRATCH.get();
++            ReencodeScratch scratch = scratchStack.acquire();
++            try {
++                int[] ints = scratch.contentsFor(bitStorage.getSize());
++                List<T> entries = compactContents(bitStorage, palette, ints, scratch);
++                Configuration configurationForPaletteSize = strategy.getConfigurationForPaletteSize(entries.size());
++                int i = configurationForPaletteSize.bitsInStorage();
++                Optional<LongStream> optional;
++                if (i != 0) {
++                    SimpleBitStorage simpleBitStorage = new SimpleBitStorage(i, entryCount, ints);
++                    optional = Optional.of(Arrays.stream(simpleBitStorage.getRaw()));
++                } else {
++                    optional = Optional.empty();
++                }
+ 
+-            var14 = new PalettedContainerRO.PackedData<>(hashMapPalette.getEntries(), optional, i);
++                var14 = new PalettedContainerRO.PackedData<>(entries, optional, i);
++            } finally {
++                scratch.identities.clear();
++                scratchStack.release();
++            }
+         } finally {
+             this.release();
+         }
+@@ -393,6 +401,30 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         return ints;
+     }
+ 
++    private static <T> List<T> compactContents(BitStorage storage, Palette<T> palette, int[] contents, ReencodeScratch scratch) {
++        storage.unpack(contents);
++        int[] remap = scratch.remapFor(palette.getSize());
++        Reference2IntOpenHashMap<Object> identities = scratch.identities;
++        identities.defaultReturnValue(-1);
++        List<T> entries = new java.util.ArrayList<>();
++        for (int index = 0; index < storage.getSize(); index++) {
++            int oldId = contents[index];
++            int newId = remap[oldId];
++            if (newId < 0) {
++                T value = palette.valueFor(oldId);
++                newId = identities.getInt(value);
++                if (newId < 0) {
++                    newId = entries.size();
++                    identities.put(value, newId);
++                    entries.add(value);
++                }
++                remap[oldId] = newId;
++            }
++            contents[index] = newId;
++        }
++        return entries;
++    }
++
+     private static final class ReencodeScratchStack {
+         private final ReencodeScratch[] cached = new ReencodeScratch[MAX_CACHED_REENCODE_DEPTH];
+         private int depth;
+@@ -419,6 +451,18 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+     private static final class ReencodeScratch {
+         private @Nullable int[] remap;
++        private @Nullable int[] contents;
++        private final Reference2IntOpenHashMap<Object> identities = new Reference2IntOpenHashMap<>();
++
++        int[] contentsFor(int length) {
++            if (length > MAX_CACHED_REENCODE_REMAP_LENGTH) {
++                return new int[length];
++            }
++            if (this.contents == null || this.contents.length < length) {
++                this.contents = new int[length];
++            }
++            return this.contents;
++        }
+ 
+         int[] remapFor(int length) {
+             if (length < 0 || length > MAX_CACHED_REENCODE_REMAP_LENGTH) {
+@@ -468,7 +512,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         } else {
+             Int2IntOpenHashMap map = new Int2IntOpenHashMap();
+             this.data.storage.getAll(id -> map.addTo(id, 1));
+-            map.int2IntEntrySet().forEach(idEntry -> countConsumer.accept(this.data.palette.valueFor(idEntry.getIntKey()), idEntry.getIntValue()));
++            var iterator = map.int2IntEntrySet().fastIterator();
++            while (iterator.hasNext()) {
++                var entry = iterator.next();
++                countConsumer.accept(this.data.palette.valueFor(entry.getIntKey()), entry.getIntValue());
++            }
+         }
+     }
+ 

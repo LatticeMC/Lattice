@@ -5,7 +5,7 @@ Subject: [PATCH] Accelerate tracked-entity visibility checks with native code
 
 
 diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
-index ab8893163ac85971a470e4a4d6fa76bd174e2bae..52ee1b1bdfbeae22e84383733ea5e89250a5f689 100644
+index 3003de55d606436a0658e4bd72677c3dc3d760c8..53e85ff3759c65b26f3fca07849a1a8e3a0c5607 100644
 --- a/net/minecraft/server/level/ChunkMap.java
 +++ b/net/minecraft/server/level/ChunkMap.java
 @@ -1,5 +1,7 @@
@@ -20,6 +20,10 @@ index ab8893163ac85971a470e4a4d6fa76bd174e2bae..52ee1b1bdfbeae22e84383733ea5e892
              this.lastTrackedChunk = chunk;
  
              final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
+-
+-            for (int i = 0, len = players.size(); i < len; ++i) {
+-                final ServerPlayer player = playersRaw[i];
+-                this.updatePlayer(player);
 +            final int playerCount = players.size();
 +
 +            // Lattice start - native horizontal-distance prefilter for large player sets
@@ -40,10 +44,7 @@ index ab8893163ac85971a470e4a4d6fa76bd174e2bae..52ee1b1bdfbeae22e84383733ea5e892
 +
 +                        final long[] visibility = new long[NativeEntityVisibility.rowLongs(playerCount)];
 +                        NativeEntityVisibility.scan(entityXyz, entityRangeSq, 1, playerXyz, playerCount, visibility);
- 
--            for (int i = 0, len = players.size(); i < len; ++i) {
--                final ServerPlayer player = playersRaw[i];
--                this.updatePlayer(player);
++
 +                        for (int i = 0; i < playerCount; ++i) {
 +                            final ServerPlayer player = playersRaw[i];
 +                            final boolean inCoarseRange = ((visibility[i >>> 6] >>> (i & 63)) & 1L) != 0L;

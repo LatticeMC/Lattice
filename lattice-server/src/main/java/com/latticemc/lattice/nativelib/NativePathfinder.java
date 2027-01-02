@@ -62,6 +62,40 @@ public final class NativePathfinder {
 
     private NativePathfinder() {}
 
+    interface ForeignPathfinder {
+        boolean available();
+        long createWorld();
+        void retireWorld(long generation);
+        void invalidate(long generation, int x, int y, int z);
+        boolean covers(long generation, int x, int y, int z, int sx, int sy, int sz);
+        long[] diagnostics();
+        long search(int mode, long generation,
+                    int[] cells, byte[] types, float[] floors, int descriptorCount,
+                    int stateMinX, int stateMinY, int stateMinZ,
+                    int stateSizeX, int stateSizeY, int stateSizeZ,
+                    int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ,
+                    int startX, int startY, int startZ,
+                    int[] tx, int[] ty, int[] tz, int targetCount,
+                    float maxRange, int maxNodes, int reachRange,
+                    int width, int height, float maxStep, int maxFall, float[] malus,
+                    float jumpHeight, float bbWidth, boolean passDoors, boolean openDoors,
+                    int mobX, int mobY, int mobZ, boolean fences, boolean ignoreRails,
+                    boolean canFloat, boolean amphibious, int levelMinY, boolean legacyOrder, int[] output);
+    }
+
+    private static final class ForeignHolder {
+        private static final ForeignPathfinder BACKEND = load();
+
+        private static ForeignPathfinder load() {
+            ForeignPathfinder backend = EntityForeign.load(ForeignPathfinder.class, "PathfinderFfm");
+            return backend != null && backend.available() ? backend : null;
+        }
+    }
+
+    static boolean isFfmAvailable() {
+        return isAvailable() && ForeignHolder.BACKEND != null;
+    }
+
     public static boolean isEnabled() {
         return enabled;
     }
@@ -72,18 +106,24 @@ public final class NativePathfinder {
 
     public static long createMirrorWorld() {
         if (!isAvailable()) return 0L;
-        return nativeCreateMirrorWorld();
+        ForeignPathfinder foreign = ForeignHolder.BACKEND;
+        return foreign == null ? nativeCreateMirrorWorld() : foreign.createWorld();
     }
 
     public static void retireMirrorWorld(long generation) {
         // A handle registered before disable still owns native resources.
-        if (generation != 0L) nativeRetireMirrorWorld(generation);
+        if (generation != 0L) {
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            if (foreign == null) nativeRetireMirrorWorld(generation);
+            else foreign.retireWorld(generation);
+        }
     }
 
     /** active logs, current-thread sections/payload/queue, retire/reject/clear counts. */
     public static long[] mirrorLifecycleDiagnostics() {
         if (!isAvailable()) throw new IllegalStateException("native pathfinder unavailable");
-        return nativeMirrorLifecycleDiagnostics();
+        ForeignPathfinder foreign = ForeignHolder.BACKEND;
+        return foreign == null ? nativeMirrorLifecycleDiagnostics() : foreign.diagnostics();
     }
 
     /** Benchmark control for comparing the native baseline with the flat-cell fast path. */
@@ -141,7 +181,7 @@ public final class NativePathfinder {
         synchronized (NativePathfinder.class) {
             if (nativeChecked) return nativeCompatible;
             try {
-                int actual = nativeAbiVersion();
+                int actual = ForeignHolder.BACKEND != null ? EXPECTED_NATIVE_ABI : nativeAbiVersion();
                 nativeCompatible = actual == EXPECTED_NATIVE_ABI;
                 if (!nativeCompatible) {
                     LatticeNative.logFallbackOnce("native_pathfinder",
@@ -176,7 +216,15 @@ public final class NativePathfinder {
         }
 
         try {
-            long header = nativeFindPath(pathTypes, floorLevels,
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            long header = foreign != null ? foreign.search(0, 0L,
+                    null, pathTypes, floorLevels, 0, 0, 0, 0, 0, 0, 0,
+                    regionMinX, regionMinY, regionMinZ, regionSizeX, regionSizeY, regionSizeZ,
+                    startX, startY, startZ, targetX, targetY, targetZ, targetCount,
+                    maxRange, maxVisitedNodes, reachRange, entityWidth, entityHeight, maxUpStep,
+                    maxFallDistance, pathfindingMalus, mobJumpHeight, bbWidth, true, false, 0, 0, 0,
+                    canWalkOverFences, mobsIgnoreRails, canFloat, isAmphibious, levelMinY, false, outPath)
+                    : nativeFindPath(pathTypes, floorLevels,
                     regionMinX, regionMinY, regionMinZ,
                     regionSizeX, regionSizeY, regionSizeZ,
                     startX, startY, startZ,
@@ -324,7 +372,17 @@ public final class NativePathfinder {
                 maxRange, maxVisitedNodes, pathfindingMalus, outPath);
         if (!isAvailable()) throw new IllegalStateException("native pathfinder unavailable");
         try {
-            long header = nativeFindPathFromStateSnapshot(
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            long header = foreign != null ? foreign.search(1, worldKey,
+                    stateCells, descriptorPathTypes, descriptorFloorHeights, descriptorCount,
+                    stateMinX, stateMinY, stateMinZ, stateSizeX, stateSizeY, stateSizeZ,
+                    regionMinX, regionMinY, regionMinZ, regionSizeX, regionSizeY, regionSizeZ,
+                    startX, startY, startZ, targetX, targetY, targetZ, targetCount,
+                    maxRange, maxVisitedNodes, reachRange, entityWidth, entityHeight, maxUpStep,
+                    maxFallDistance, pathfindingMalus, mobJumpHeight, bbWidth,
+                    canPassDoors, canOpenDoors, mobBlockX, mobBlockY, mobBlockZ,
+                    canWalkOverFences, mobsIgnoreRails, canFloat, isAmphibious, levelMinY, legacyOrder, outPath)
+                    : nativeFindPathFromStateSnapshot(
                     stateCells, descriptorPathTypes, descriptorFloorHeights, descriptorCount,
                     stateMinX, stateMinY, stateMinZ, stateSizeX, stateSizeY, stateSizeZ,
                     regionMinX, regionMinY, regionMinZ, regionSizeX, regionSizeY, regionSizeZ,
@@ -384,7 +442,16 @@ public final class NativePathfinder {
                                                                 boolean canFloat, boolean isAmphibious, int levelMinY,
                                                                 int[] outPath) {
         try {
-            long header = nativeFindPathFromStateMirror(worldKey,
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            long header = foreign != null ? foreign.search(2, worldKey,
+                    null, null, null, 0, 0, 0, 0, 0, 0, 0,
+                    regionMinX, regionMinY, regionMinZ, regionSizeX, regionSizeY, regionSizeZ,
+                    startX, startY, startZ, targetX, targetY, targetZ, targetCount,
+                    maxRange, maxVisitedNodes, reachRange, entityWidth, entityHeight, maxUpStep,
+                    maxFallDistance, pathfindingMalus, mobJumpHeight, bbWidth,
+                    canPassDoors, canOpenDoors, mobBlockX, mobBlockY, mobBlockZ,
+                    canWalkOverFences, mobsIgnoreRails, canFloat, isAmphibious, levelMinY, false, outPath)
+                    : nativeFindPathFromStateMirror(worldKey,
                     regionMinX, regionMinY, regionMinZ, regionSizeX, regionSizeY, regionSizeZ,
                     startX, startY, startZ, targetX, targetY, targetZ, targetCount,
                     maxRange, maxVisitedNodes, reachRange, entityWidth, entityHeight, maxUpStep,
@@ -404,7 +471,9 @@ public final class NativePathfinder {
     public static void invalidateStateMirror(long worldKey, int x, int y, int z) {
         if (!nativeChecked || !nativeCompatible || nativeDisabled || !LatticeNative.isLoaded()) return;
         try {
-            nativeInvalidateStateMirror(worldKey, x, y, z);
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            if (foreign == null) nativeInvalidateStateMirror(worldKey, x, y, z);
+            else foreign.invalidate(worldKey, x, y, z);
         } catch (UnsatisfiedLinkError | RuntimeException e) {
             nativeDisabled = true;
             LatticeNative.logFallbackOnce("native_pathfinder", e.getMessage());
@@ -467,7 +536,10 @@ public final class NativePathfinder {
         long start = System.nanoTime();
         boolean covered = false;
         try {
-            covered = nativeStateMirrorCovers(worldKey, minX, minY, minZ, sizeX, sizeY, sizeZ);
+            ForeignPathfinder foreign = ForeignHolder.BACKEND;
+            covered = foreign == null
+                    ? nativeStateMirrorCovers(worldKey, minX, minY, minZ, sizeX, sizeY, sizeZ)
+                    : foreign.covers(worldKey, minX, minY, minZ, sizeX, sizeY, sizeZ);
             return covered;
         } catch (UnsatisfiedLinkError | RuntimeException e) {
             nativeDisabled = true;

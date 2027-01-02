@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sun, 15 Nov 2026 12:00:00 +0800
+Subject: [PATCH] Use thread confined worldgen LCG and exact shifts
+
+Reuse the platform single-threaded LCG at method-local call sites.
+WorldgenRandom must dispatch next(bits) directly to preserve seed consumption.
+Shared and seed-protected random sources are unchanged.
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index d8e853e617c29db129f0efa408bc08f7b06040d3..cb8c2ec73622246fa3e04b4e467feb87cfc6dfb6 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -504,9 +504,9 @@ public interface Aquifer {
+         private int computeRandomizedFluidSurfaceLevel(int x, int y, int z, int maxSurfaceLevel) {
+             int i = 16;
+             int i1 = 40;
+-            int i2 = Math.floorDiv(x, 16);
++            int i2 = x >> 4;
+             int i3 = Math.floorDiv(y, 40);
+-            int i4 = Math.floorDiv(z, 16);
++            int i4 = z >> 4;
+             int i5 = i3 * 40 + 20;
+             int i6 = 10;
+             double d = this.fluidLevelSpreadNoise.compute(new DensityFunction.SinglePointContext(i2, i3, i4)) * 10.0;
+@@ -520,9 +520,9 @@ public interface Aquifer {
+             if (surfaceLevel <= -10 && surfaceLevel != DimensionType.WAY_BELOW_MIN_Y && fluidStatus.fluidType != Blocks.LAVA.defaultBlockState()) {
+                 int i = 64;
+                 int i1 = 40;
+-                int i2 = Math.floorDiv(x, 64);
++                int i2 = x >> 6;
+                 int i3 = Math.floorDiv(y, 40);
+-                int i4 = Math.floorDiv(z, 64);
++                int i4 = z >> 6;
+                 double d = this.lavaNoise.compute(new DensityFunction.SinglePointContext(i2, i3, i4));
+                 if (Math.abs(d) > 0.3) {
+                     blockState = Blocks.LAVA.defaultBlockState();
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index ab6baa865f73904c16d88422a88bb51434541257..e0e812d1ce014345b3834f3985188f780748b8a0 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -263,7 +263,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+     ) {
+         if (!SharedConstants.DEBUG_DISABLE_CARVERS) {
+             BiomeManager biomeManager1 = biomeManager.withDifferentSource((x, y, z) -> this.biomeSource.getNoiseBiome(x, y, z, random.sampler()));
+-            WorldgenRandom worldgenRandom = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
++            WorldgenRandom worldgenRandom = new WorldgenRandom(new SingleThreadedRandomSource(RandomSupport.generateUniqueSeed()));
+             int i = 8;
+             ChunkPos pos = chunk.getPos();
+             NoiseChunk noiseChunk = chunk.getOrCreateNoiseChunk(chunkAccess -> this.createNoiseChunk(chunkAccess, structureManager, Blender.of(region), random));
+@@ -448,7 +448,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         if (!this.settings.value().disableMobGeneration()) {
+             ChunkPos center = region.getCenter();
+             Holder<Biome> biome = region.getBiome(center.getWorldPosition().atY(region.getMaxY()));
+-            WorldgenRandom worldgenRandom = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
++            WorldgenRandom worldgenRandom = new WorldgenRandom(new SingleThreadedRandomSource(RandomSupport.generateUniqueSeed()));
+             worldgenRandom.setDecorationSeed(region.getSeed(), center.getMinBlockX(), center.getMinBlockZ());
+             NaturalSpawner.spawnMobsForChunkGeneration(region, biome, center, worldgenRandom);
+         }
+diff --git a/net/minecraft/world/level/levelgen/WorldgenRandom.java b/net/minecraft/world/level/levelgen/WorldgenRandom.java
+index 49c50102348c60fe5b3144939d804579ce4d7aa4..ab9d0769edb2d0471fc3812626d0b2eb4916f99c 100644
+--- a/net/minecraft/world/level/levelgen/WorldgenRandom.java
++++ b/net/minecraft/world/level/levelgen/WorldgenRandom.java
+@@ -31,7 +31,9 @@ public class WorldgenRandom extends LegacyRandomSource {
+         this.count++;
+         return this.randomSource instanceof LegacyRandomSource legacyRandomSource
+             ? legacyRandomSource.next(bits)
+-            : (int)(this.randomSource.nextLong() >>> 64 - bits);
++            : this.randomSource instanceof SingleThreadedRandomSource singleThreadedRandomSource
++                ? singleThreadedRandomSource.next(bits)
++                : (int)(this.randomSource.nextLong() >>> 64 - bits);
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/levelgen/feature/GeodeFeature.java b/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+index 24b626e536e574062abf4f176fa09ecff7d13581..861c386d22e6397665902e16ebd1ad3b2a741029 100644
+--- a/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+@@ -41,7 +41,7 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+         int i1 = geodeConfiguration.maxGenOffset;
+         List<Pair<BlockPos, Integer>> list = Lists.newLinkedList();
+         int i2 = geodeConfiguration.distributionPoints.sample(randomSource);
+-        WorldgenRandom worldgenRandom = new WorldgenRandom(new LegacyRandomSource(worldGenLevel.getSeed()));
++        WorldgenRandom worldgenRandom = new WorldgenRandom(new net.minecraft.world.level.levelgen.SingleThreadedRandomSource(worldGenLevel.getSeed()));
+         NormalNoise normalNoise = NormalNoise.create(worldgenRandom, -4, 1.0);
+         List<BlockPos> list1 = Lists.newLinkedList();
+         double d = (double)i2 / geodeConfiguration.outerWallDistance.getMaxValue();
+diff --git a/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java b/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
+index 0495bb925e596c3b75f7356b66d2b58d4e738cb7..181fc70f346136c7cc8f1ebe0c80a84505b8916b 100644
+--- a/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
++++ b/net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.java
+@@ -71,7 +71,7 @@ public class RandomSpreadStructurePlacement extends StructurePlacement {
+     private ChunkPos lattice$getPotentialStructureChunk(long seed, int regionX, int regionZ, net.minecraft.util.RandomSource protectedRandom) {
+         int i = Math.floorDiv(regionX, this.spacing);
+         int i1 = Math.floorDiv(regionZ, this.spacing);
+-        WorldgenRandom worldgenRandom = new WorldgenRandom(new LegacyRandomSource(0L));
++        WorldgenRandom worldgenRandom = new WorldgenRandom(new net.minecraft.world.level.levelgen.SingleThreadedRandomSource(0L));
+         if (protectedRandom == null) {
+             worldgenRandom.setLargeFeatureWithSalt(seed, i, i1, this.salt());
+         } else {

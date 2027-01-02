@@ -45,8 +45,6 @@ FleeTargetResult sample_flee_target(const FleeTargetInputs& in) noexcept {
         return result;
     }
 
-    const double self_threat_sq = sq_distance(in.self_x, in.self_y, in.self_z,
-                                              in.threat_x, in.threat_y, in.threat_z);
     double best_score = -std::numeric_limits<double>::infinity();
 
     for (std::size_t i = 0; i < in.candidate_count; ++i) {
@@ -59,7 +57,7 @@ FleeTargetResult sample_flee_target(const FleeTargetInputs& in) noexcept {
 
         const double candidate_threat_sq = sq_distance(x, y, z, in.threat_x, in.threat_y, in.threat_z);
         const double candidate_self_sq   = sq_distance(x, y, z, in.self_x, in.self_y, in.self_z);
-        const double score = (candidate_threat_sq - self_threat_sq) - candidate_self_sq * 0.25;
+        const double score = candidate_threat_sq - candidate_self_sq * 0.10;
 
         if (score > best_score) {
             best_score = score;

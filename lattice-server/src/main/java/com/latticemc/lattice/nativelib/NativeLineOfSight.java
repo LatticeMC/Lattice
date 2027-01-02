@@ -18,6 +18,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.block.state.BlockState;
 
 public final class NativeLineOfSight {
+    static final int FFM_SINGLE_MAX_VISITS = 32;
     private static final double MIN_NATIVE_DISTANCE_SQ = 4.0D * 4.0D;
     private static final double MAX_LOS_DISTANCE_SQ = 128.0D * 128.0D;
     private static final int MAX_RAY_MASK_VOLUME = 32768;
@@ -48,6 +49,22 @@ public final class NativeLineOfSight {
             int regionMinX, int regionMinY, int regionMinZ,
             int regionSizeX, int regionSizeY, int regionSizeZ
     ) {}
+
+    interface ForeignLos {
+        boolean hasSingle();
+
+        boolean hasBatch();
+
+        boolean checkSingle(double fromX, double fromY, double fromZ, double toX, double toY, double toZ,
+                            SolidMask mask, int maskBytes);
+
+        void checkBatch(double[] fromX, double[] fromY, double[] fromZ, double[] toX, double[] toY, double[] toZ,
+                        SolidMask mask, int maskBytes, boolean[] results);
+    }
+
+    private static final class ForeignHolder {
+        private static final ForeignLos LOS = EntityForeign.load(ForeignLos.class, "LineOfSightFfm");
+    }
 
     private record SectionKey(int levelIdentity, ResourceKey<Level> dimension, int sectionX, int sectionY, int sectionZ) {}
 
@@ -127,33 +144,98 @@ public final class NativeLineOfSight {
     public static boolean hasLineOfSight(double fromX, double fromY, double fromZ,
                                          double toX, double toY, double toZ,
                                          SolidMask mask) {
-        validate(mask);
-        if (LatticeNative.isLoaded()) {
-            return nativeCheckSingle(fromX, fromY, fromZ, toX, toY, toZ,
-                    mask.data, mask.regionMinX, mask.regionMinY, mask.regionMinZ,
-                    mask.regionSizeX, mask.regionSizeY, mask.regionSizeZ);
+        int maskBytes = validate(mask);
+        boolean nativeLoaded = LatticeNative.isLoaded();
+        if (nativeLoaded && supportsNativeRegion(mask)) {
+            ForeignLos foreign = ForeignHolder.LOS;
+            if (foreign == null || !foreign.hasSingle()) {
+                return jniSingle(fromX, fromY, fromZ, toX, toY, toZ, mask);
+            }
+            if (maxMaskVisits(mask) <= FFM_SINGLE_MAX_VISITS) {
+                return foreign.checkSingle(fromX, fromY, fromZ, toX, toY, toZ, mask, maskBytes);
+            }
         }
-        LatticeNative.logFallbackOnce("native_los", "native line-of-sight unavailable");
-        return javaHasLineOfSight(fromX, fromY, fromZ, toX, toY, toZ, mask);
+        if (!nativeLoaded) {
+            LatticeNative.logFallbackOnce("native_los", "native line-of-sight unavailable");
+        }
+        return nativeLikeDda(fromX, fromY, fromZ, toX, toY, toZ, mask);
     }
 
     public static boolean[] hasLineOfSightBatch(double[] fromX, double[] fromY, double[] fromZ,
                                                 double[] toX, double[] toY, double[] toZ,
                                                 SolidMask mask) {
-        validate(mask);
+        int maskBytes = validate(mask);
         int count = validateBatch(fromX, fromY, fromZ, toX, toY, toZ);
         boolean[] results = new boolean[count];
-        if (LatticeNative.isLoaded()) {
-            nativeCheckBatch(fromX, fromY, fromZ, toX, toY, toZ,
-                    mask.data, mask.regionMinX, mask.regionMinY, mask.regionMinZ,
-                    mask.regionSizeX, mask.regionSizeY, mask.regionSizeZ, results);
+        boolean nativeLoaded = LatticeNative.isLoaded();
+        if (nativeLoaded && supportsNativeRegion(mask)) {
+            ForeignLos foreign = ForeignHolder.LOS;
+            if (foreign != null && foreign.hasBatch()) {
+                foreign.checkBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, maskBytes, results);
+            } else {
+                jniBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, results);
+            }
             return results;
         }
-        LatticeNative.logFallbackOnce("native_los", "native line-of-sight unavailable");
-        for (int i = 0; i < count; ++i) {
-            results[i] = javaHasLineOfSight(fromX[i], fromY[i], fromZ[i], toX[i], toY[i], toZ[i], mask);
+        if (!nativeLoaded) {
+            LatticeNative.logFallbackOnce("native_los", "native line-of-sight unavailable");
         }
+        javaBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, results);
         return results;
+    }
+
+    static boolean isFfmSingleAvailable() {
+        return LatticeNative.isLoaded() && ForeignHolder.LOS != null && ForeignHolder.LOS.hasSingle();
+    }
+
+    static boolean isFfmBatchAvailable() {
+        return LatticeNative.isLoaded() && ForeignHolder.LOS != null && ForeignHolder.LOS.hasBatch();
+    }
+
+    // Explicit backends for parity and benchmarks with identical inputs and caller-owned output.
+    static boolean hasLineOfSightJni(double fromX, double fromY, double fromZ, double toX, double toY, double toZ,
+                                    SolidMask mask) {
+        validateNative(mask);
+        return jniSingle(fromX, fromY, fromZ, toX, toY, toZ, mask);
+    }
+
+    static boolean hasLineOfSightFfm(double fromX, double fromY, double fromZ, double toX, double toY, double toZ,
+                                    SolidMask mask) {
+        int maskBytes = validateNative(mask);
+        if (!isFfmSingleAvailable()) {
+            throw new IllegalStateException("LOS single FFM binding unavailable");
+        }
+        return ForeignHolder.LOS.checkSingle(fromX, fromY, fromZ, toX, toY, toZ, mask, maskBytes);
+    }
+
+    static boolean hasLineOfSightJava(double fromX, double fromY, double fromZ, double toX, double toY, double toZ,
+                                     SolidMask mask) {
+        validate(mask);
+        return nativeLikeDda(fromX, fromY, fromZ, toX, toY, toZ, mask);
+    }
+
+    static void checkBatchJniInto(double[] fromX, double[] fromY, double[] fromZ, double[] toX, double[] toY, double[] toZ,
+                                  SolidMask mask, boolean[] results) {
+        validateNative(mask);
+        validateBatchOutput(results, validateBatch(fromX, fromY, fromZ, toX, toY, toZ));
+        jniBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, results);
+    }
+
+    static void checkBatchFfmInto(double[] fromX, double[] fromY, double[] fromZ, double[] toX, double[] toY, double[] toZ,
+                                  SolidMask mask, boolean[] results) {
+        int maskBytes = validateNative(mask);
+        validateBatchOutput(results, validateBatch(fromX, fromY, fromZ, toX, toY, toZ));
+        if (!isFfmBatchAvailable()) {
+            throw new IllegalStateException("LOS batch FFM binding unavailable");
+        }
+        ForeignHolder.LOS.checkBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, maskBytes, results);
+    }
+
+    static void checkBatchJavaInto(double[] fromX, double[] fromY, double[] fromZ, double[] toX, double[] toY, double[] toZ,
+                                   SolidMask mask, boolean[] results) {
+        validate(mask);
+        validateBatchOutput(results, validateBatch(fromX, fromY, fromZ, toX, toY, toZ));
+        javaBatch(fromX, fromY, fromZ, toX, toY, toZ, mask, results);
     }
 
     public static Boolean tryHasLineOfSight(Mob mob, Entity entity) {
@@ -247,6 +329,9 @@ public final class NativeLineOfSight {
             if (distanceSq < MIN_NATIVE_DISTANCE_SQ) {
                 continue;
             }
+            if (!canBuildRayMask(fromX, fromY, fromZ, toX, toY, toZ)) {
+                continue;
+            }
 
             int toBlockX = Mth.floor(toX);
             int toBlockY = Mth.floor(toY);
@@ -268,7 +353,7 @@ public final class NativeLineOfSight {
         long sizeZL = (long)maxZ - minZ + 1L;
         long maskVolume = volume(sizeXL, sizeYL, sizeZL);
         if (sizeXL <= 0L || sizeYL <= 0L || sizeZL <= 0L
-                || sizeXL > Integer.MAX_VALUE || sizeYL > Integer.MAX_VALUE || sizeZL > Integer.MAX_VALUE
+                || sizeXL > MAX_RAY_MASK_VOLUME || sizeYL > MAX_RAY_MASK_VOLUME || sizeZL > MAX_RAY_MASK_VOLUME
                 || maskVolume > MAX_RAY_MASK_VOLUME) {
             return results;
         }
@@ -295,6 +380,7 @@ public final class NativeLineOfSight {
             double toZ = entity.getZ();
             double distanceSq = distanceToSqr(fromX, fromY, fromZ, toX, toY, toZ);
             if (distanceSq < MIN_NATIVE_DISTANCE_SQ || distanceSq > MAX_LOS_DISTANCE_SQ) continue;
+            if (!canBuildRayMask(fromX, fromY, fromZ, toX, toY, toZ)) continue;
             candidateIndices[nativeIndex] = i;
             fromXs[nativeIndex] = fromX;
             fromYs[nativeIndex] = fromY;
@@ -332,19 +418,25 @@ public final class NativeLineOfSight {
     private static SolidMask computeRaySolidMask(Level level,
                                                  double fromX, double fromY, double fromZ,
                                                  double toX, double toY, double toZ) {
+        if (!canBuildRayMask(fromX, fromY, fromZ, toX, toY, toZ)) return null;
         int minX = Math.min(Mth.floor(fromX), Mth.floor(toX)) - 1;
         int minY = Math.max(level.getMinY(), Math.min(Mth.floor(fromY), Mth.floor(toY)) - 1);
         int minZ = Math.min(Mth.floor(fromZ), Mth.floor(toZ)) - 1;
         int maxX = Math.max(Mth.floor(fromX), Mth.floor(toX)) + 1;
         int maxY = Math.min(level.getMaxY(), Math.max(Mth.floor(fromY), Mth.floor(toY)) + 1);
         int maxZ = Math.max(Mth.floor(fromZ), Mth.floor(toZ)) + 1;
-        int sizeX = maxX - minX + 1;
-        int sizeY = maxY - minY + 1;
-        int sizeZ = maxZ - minZ + 1;
-        if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0 || volume(sizeX, sizeY, sizeZ) > MAX_RAY_MASK_VOLUME) {
+        long sizeXL = (long)maxX - minX + 1L;
+        long sizeYL = (long)maxY - minY + 1L;
+        long sizeZL = (long)maxZ - minZ + 1L;
+        if (sizeXL <= 0L || sizeYL <= 0L || sizeZL <= 0L
+                || sizeXL > MAX_RAY_MASK_VOLUME || sizeYL > MAX_RAY_MASK_VOLUME || sizeZL > MAX_RAY_MASK_VOLUME
+                || volume(sizeXL, sizeYL, sizeZL) > MAX_RAY_MASK_VOLUME) {
             return null;
         }
 
+        int sizeX = (int)sizeXL;
+        int sizeY = (int)sizeYL;
+        int sizeZ = (int)sizeZL;
         int maskVolume = Math.toIntExact(volume(sizeX, sizeY, sizeZ));
         RayMaskScratch scratch = RAY_MASK_SCRATCH.get();
         scratch.beginSectionLookup();
@@ -352,6 +444,27 @@ public final class NativeLineOfSight {
                 minX, minY, minZ, sizeX, sizeY, sizeZ);
         fillRayMask(level, fromX, fromY, fromZ, toX, toY, toZ, mask, scratch);
         return mask;
+    }
+
+    private static boolean canBuildRayMask(double fromX, double fromY, double fromZ,
+                                            double toX, double toY, double toZ) {
+        return canBuildRayMaskAxis(fromX, toX)
+                && canBuildRayMaskAxis(fromY, toY)
+                && canBuildRayMaskAxis(fromZ, toZ);
+    }
+
+    private static boolean canBuildRayMaskAxis(double from, double to) {
+        // Reserve the padding cell before converting world coordinates to int.
+        if (!(from >= (double)Integer.MIN_VALUE + 1.0D && from < Integer.MAX_VALUE
+                && to >= (double)Integer.MIN_VALUE + 1.0D && to < Integer.MAX_VALUE)) return false;
+        double adjustment = 1.0E-7D * (from - to);
+        double start = from + adjustment;
+        double diff = (to - adjustment) - start;
+        if (!Double.isFinite(diff)) return false;
+        double normalizedDiff = diff == 0.0D ? Double.MAX_VALUE : Math.signum(diff) / diff;
+        double fraction = start - Math.floor(start);
+        // An infinite reciprocal is legal; only Infinity * 0 loses the next step.
+        return !Double.isNaN(normalizedDiff * (diff > 0.0D ? 1.0D - fraction : fraction));
     }
 
     private static void fillRayMask(Level level,
@@ -371,9 +484,9 @@ public final class NativeLineOfSight {
         double toYAdj = toY - adjY;
         double toZAdj = toZ - adjZ;
 
-        int currX = Mth.floor(fromXAdj);
-        int currY = Mth.floor(fromYAdj);
-        int currZ = Mth.floor(fromZAdj);
+        long currX = (long)Math.floor(fromXAdj);
+        long currY = (long)Math.floor(fromYAdj);
+        long currZ = (long)Math.floor(fromZAdj);
         double diffX = toXAdj - fromXAdj;
         double diffY = toYAdj - fromYAdj;
         double diffZ = toZAdj - fromZAdj;
@@ -409,43 +522,32 @@ public final class NativeLineOfSight {
         }
     }
 
-    private static void setRayMaskBlock(Level level, BlockPos.MutableBlockPos pos, int x, int y, int z,
+    private static void setRayMaskBlock(Level level, BlockPos.MutableBlockPos pos, long x, long y, long z,
                                          SolidMask mask, RayMaskScratch scratch) {
         if (x < mask.regionMinX || y < mask.regionMinY || z < mask.regionMinZ
-                || x >= mask.regionMinX + mask.regionSizeX
-                || y >= mask.regionMinY + mask.regionSizeY
-                || z >= mask.regionMinZ + mask.regionSizeZ) {
+                || x >= (long)mask.regionMinX + mask.regionSizeX
+                || y >= (long)mask.regionMinY + mask.regionSizeY
+                || z >= (long)mask.regionMinZ + mask.regionSizeZ) {
             return;
         }
-        pos.set(x, y, z);
-        if (isSectionMaskSolid(level, pos, x, y, z, scratch)) {
-            int localX = x - mask.regionMinX;
-            int localY = y - mask.regionMinY;
-            int localZ = z - mask.regionMinZ;
+        int blockX = Math.toIntExact(x);
+        int blockY = Math.toIntExact(y);
+        int blockZ = Math.toIntExact(z);
+        pos.set(blockX, blockY, blockZ);
+        if (isSectionMaskSolid(level, pos, blockX, blockY, blockZ, scratch)) {
+            int localX = (int)(x - mask.regionMinX);
+            int localY = (int)(y - mask.regionMinY);
+            int localZ = (int)(z - mask.regionMinZ);
             mask.data[index(localX, localY, localZ, mask.regionSizeX, mask.regionSizeZ)] = 1;
         }
     }
 
-    private static boolean javaHasLineOfSight(double fromX, double fromY, double fromZ,
-                                              double toX, double toY, double toZ,
-                                              SolidMask mask) {
-        double[] fx = {fromX};
-        double[] fy = {fromY};
-        double[] fz = {fromZ};
-        double[] tx = {toX};
-        double[] ty = {toY};
-        double[] tz = {toZ};
-        return hasLineOfSightBatchJava(fx, fy, fz, tx, ty, tz, mask)[0];
-    }
-
-    private static boolean[] hasLineOfSightBatchJava(double[] fromX, double[] fromY, double[] fromZ,
-                                                     double[] toX, double[] toY, double[] toZ,
-                                                     SolidMask mask) {
-        boolean[] results = new boolean[fromX.length];
-        for (int i = 0; i < fromX.length; ++i) {
+    private static void javaBatch(double[] fromX, double[] fromY, double[] fromZ,
+                                  double[] toX, double[] toY, double[] toZ,
+                                  SolidMask mask, boolean[] results) {
+        for (int i = 0; i < results.length; ++i) {
             results[i] = nativeLikeDda(fromX[i], fromY[i], fromZ[i], toX[i], toY[i], toZ[i], mask);
         }
-        return results;
     }
 
     private static boolean nativeLikeDda(double fromX, double fromY, double fromZ,
@@ -461,12 +563,13 @@ public final class NativeLineOfSight {
         double toXAdj = toX - adjX;
         double toYAdj = toY - adjY;
         double toZAdj = toZ - adjZ;
-        int currX = Mth.floor(fromXAdj);
-        int currY = Mth.floor(fromYAdj);
-        int currZ = Mth.floor(fromZAdj);
+        long currX = (long)Math.floor(fromXAdj);
+        long currY = (long)Math.floor(fromYAdj);
+        long currZ = (long)Math.floor(fromZAdj);
         double diffX = toXAdj - fromXAdj;
         double diffY = toYAdj - fromYAdj;
         double diffZ = toZAdj - fromZAdj;
+        if (!Double.isFinite(diffX) || !Double.isFinite(diffY) || !Double.isFinite(diffZ)) return false;
         int dx = (int)Math.signum(diffX);
         int dy = (int)Math.signum(diffY);
         int dz = (int)Math.signum(diffZ);
@@ -476,16 +579,19 @@ public final class NativeLineOfSight {
         double normalizedCurrX = normalizedDiffX * (diffX > 0.0D ? 1.0D - Mth.frac(fromXAdj) : Mth.frac(fromXAdj));
         double normalizedCurrY = normalizedDiffY * (diffY > 0.0D ? 1.0D - Mth.frac(fromYAdj) : Mth.frac(fromYAdj));
         double normalizedCurrZ = normalizedDiffZ * (diffZ > 0.0D ? 1.0D - Mth.frac(fromZAdj) : Mth.frac(fromZAdj));
+        // Match the shared native kernel's unproven result for Infinity * 0.
+        // Infinity alone is valid: that axis need not cross another voxel.
+        if (Double.isNaN(normalizedCurrX) || Double.isNaN(normalizedCurrY) || Double.isNaN(normalizedCurrZ)) return false;
         for (;;) {
             if (currX < mask.regionMinX || currY < mask.regionMinY || currZ < mask.regionMinZ
-                    || currX >= mask.regionMinX + mask.regionSizeX
-                    || currY >= mask.regionMinY + mask.regionSizeY
-                    || currZ >= mask.regionMinZ + mask.regionSizeZ) {
+                    || currX >= (long) mask.regionMinX + mask.regionSizeX
+                    || currY >= (long) mask.regionMinY + mask.regionSizeY
+                    || currZ >= (long) mask.regionMinZ + mask.regionSizeZ) {
                 return false;
             }
-            int localX = currX - mask.regionMinX;
-            int localY = currY - mask.regionMinY;
-            int localZ = currZ - mask.regionMinZ;
+            int localX = (int)(currX - mask.regionMinX);
+            int localY = (int)(currY - mask.regionMinY);
+            int localZ = (int)(currZ - mask.regionMinZ);
             if (mask.data[index(localX, localY, localZ, mask.regionSizeX, mask.regionSizeZ)] != 0) return false;
             if (normalizedCurrX > 1.0D && normalizedCurrY > 1.0D && normalizedCurrZ > 1.0D) return true;
             if (normalizedCurrX < normalizedCurrY) {
@@ -589,13 +695,40 @@ public final class NativeLineOfSight {
         return (y * sizeZ + z) * sizeX + x;
     }
 
-    private static void validate(SolidMask mask) {
+    private static int validate(SolidMask mask) {
         if (mask == null || mask.data == null) throw new IllegalArgumentException("null mask");
-        long needed = volume(mask.regionSizeX, mask.regionSizeY, mask.regionSizeZ);
+        long rows = (long) mask.regionSizeY * mask.regionSizeZ;
+        // Bound the product before multiplying the third dimension.
         if (mask.regionSizeX <= 0 || mask.regionSizeY <= 0 || mask.regionSizeZ <= 0
-                || needed > Integer.MAX_VALUE || mask.data.length < needed) {
+                || rows > Integer.MAX_VALUE || rows * mask.regionSizeX > mask.data.length) {
             throw new IllegalArgumentException("invalid mask");
         }
+        return (int) (rows * mask.regionSizeX);
+    }
+
+    private static boolean fitsNativeAxis(int min, int size) {
+        return min > Integer.MIN_VALUE && (long) min + size <= Integer.MAX_VALUE;
+    }
+
+    static long maxMaskVisits(SolidMask mask) {
+        // Each axis advances at most size - 1 times or repeats at most once.
+        return (long) mask.regionSizeX + mask.regionSizeY + mask.regionSizeZ + 1L;
+    }
+
+    private static boolean supportsNativeRegion(SolidMask mask) {
+        // The native DDA holds visit counts, exclusive ends and steps out of the mask in int.
+        return fitsNativeAxis(mask.regionMinX, mask.regionSizeX)
+                && fitsNativeAxis(mask.regionMinY, mask.regionSizeY)
+                && fitsNativeAxis(mask.regionMinZ, mask.regionSizeZ)
+                && maxMaskVisits(mask) <= Integer.MAX_VALUE;
+    }
+
+    private static int validateNative(SolidMask mask) {
+        int maskBytes = validate(mask);
+        if (!supportsNativeRegion(mask)) {
+            throw new IllegalArgumentException("mask exceeds native LOS range");
+        }
+        return maskBytes;
     }
 
     private static int validateBatch(double[] fromX, double[] fromY, double[] fromZ,
@@ -611,6 +744,12 @@ public final class NativeLineOfSight {
         return count;
     }
 
+    private static void validateBatchOutput(boolean[] results, int count) {
+        if (results == null || results.length != count) {
+            throw new IllegalArgumentException("result array length must match coordinate arrays");
+        }
+    }
+
     private static double distanceToSqr(double fromX, double fromY, double fromZ, double toX, double toY, double toZ) {
         double dx = toX - fromX;
         double dy = toY - fromY;
@@ -624,6 +763,22 @@ public final class NativeLineOfSight {
 
     private static long volume(long sizeX, long sizeY, long sizeZ) {
         return sizeX * sizeY * sizeZ;
+    }
+
+    private static boolean jniSingle(double fromX, double fromY, double fromZ, double toX, double toY, double toZ,
+                                     SolidMask mask) {
+        return nativeCheckSingle(fromX, fromY, fromZ, toX, toY, toZ,
+                mask.data, mask.regionMinX, mask.regionMinY, mask.regionMinZ,
+                mask.regionSizeX, mask.regionSizeY, mask.regionSizeZ);
+    }
+
+    private static void jniBatch(double[] fromX, double[] fromY, double[] fromZ, double[] toX, double[] toY, double[] toZ,
+                                 SolidMask mask, boolean[] results) {
+        if (results.length != 0) {
+            nativeCheckBatch(fromX, fromY, fromZ, toX, toY, toZ,
+                    mask.data, mask.regionMinX, mask.regionMinY, mask.regionMinZ,
+                    mask.regionSizeX, mask.regionSizeY, mask.regionSizeZ, results);
+        }
     }
 
     private static native boolean nativeCheckSingle(

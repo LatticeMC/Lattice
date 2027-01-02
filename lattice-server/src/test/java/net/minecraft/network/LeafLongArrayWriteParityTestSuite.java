@@ -34,6 +34,14 @@ class LeafLongArrayWriteParityTestSuite {
     }
 
     @Test
+    void longArrayWritesMatchReferenceForCompositeBuffers() {
+        for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+            assertLongArrayMatchesReference(2, order);
+            assertFixedSizeLongArrayMatchesReference(2, order);
+        }
+    }
+
+    @Test
     void longArrayWritePreservesIncrementalCapacityFailure() {
         long[] values = Arrays.copyOf(VALUES, 3);
         for (int capacity = 0; capacity < VarInt.getByteSize(values.length) + values.length * Long.BYTES; capacity++) {
@@ -82,8 +90,12 @@ class LeafLongArrayWriteParityTestSuite {
     }
 
     private static void assertLongArrayMatchesReference(boolean direct, ByteOrder order) {
-        ByteBuf expected = buffer(direct, order);
-        ByteBuf actualSource = buffer(direct, order);
+        assertLongArrayMatchesReference(direct ? 1 : 0, order);
+    }
+
+    private static void assertLongArrayMatchesReference(int backend, ByteOrder order) {
+        ByteBuf expected = buffer(backend, order);
+        ByteBuf actualSource = buffer(backend, order);
         try {
             FriendlyByteBuf actual = new FriendlyByteBuf(actualSource);
             writeLongArrayReference(expected, VALUES);
@@ -97,8 +109,12 @@ class LeafLongArrayWriteParityTestSuite {
     }
 
     private static void assertFixedSizeLongArrayMatchesReference(boolean direct, ByteOrder order) {
-        ByteBuf expected = buffer(direct, order);
-        ByteBuf actualSource = buffer(direct, order);
+        assertFixedSizeLongArrayMatchesReference(direct ? 1 : 0, order);
+    }
+
+    private static void assertFixedSizeLongArrayMatchesReference(int backend, ByteOrder order) {
+        ByteBuf expected = buffer(backend, order);
+        ByteBuf actualSource = buffer(backend, order);
         try {
             FriendlyByteBuf actual = new FriendlyByteBuf(actualSource);
             writeFixedSizeLongArrayReference(expected, VALUES);
@@ -111,8 +127,16 @@ class LeafLongArrayWriteParityTestSuite {
         }
     }
 
-    private static ByteBuf buffer(boolean direct, ByteOrder order) {
-        return (direct ? Unpooled.directBuffer() : Unpooled.buffer()).order(order);
+    private static ByteBuf buffer(int backend, ByteOrder order) {
+        ByteBuf buffer = switch (backend) {
+            case 0 -> Unpooled.buffer();
+            case 1 -> Unpooled.directBuffer();
+            case 2 -> Unpooled.compositeBuffer()
+                .addComponents(true, Unpooled.buffer(4), Unpooled.buffer(64))
+                .clear();
+            default -> throw new IllegalArgumentException("Unknown backend: " + backend);
+        };
+        return buffer.order(order);
     }
 
     private static void writeLongArrayReference(ByteBuf buffer, long[] values) {

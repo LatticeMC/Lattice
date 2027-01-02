@@ -81,9 +81,10 @@ public final class NativeBrainEligibility {
         validate(batch);
         int behaviorCount = batch.behaviorCount();
         int words = batch.memoryWordCount();
-        long[] requiredRegistered = new long[behaviorCount * words];
-        long[] requiredPresent = new long[behaviorCount * words];
-        long[] requiredAbsent = new long[behaviorCount * words];
+        int maskWords = Math.multiplyExact(behaviorCount, words);
+        long[] requiredRegistered = new long[maskWords];
+        long[] requiredPresent = new long[maskWords];
+        long[] requiredAbsent = new long[maskWords];
         int[] requirementOffsets = batch.requirementOffsets();
         int[] requirementMemoryIds = batch.requirementMemoryIds();
         byte[] requirementStatuses = batch.requirementStatuses();
@@ -157,14 +158,21 @@ public final class NativeBrainEligibility {
         evaluatePackedIntoValidated(batch, outputEligibleBits);
     }
 
+    /** Returns whether the loaded library offers a usable native evaluator. */
     public static boolean isAvailable() {
         LatticeNative.ensureLoaded();
-        return isNativeUsable();
+        ForeignEvaluator foreign = foreignEvaluator();
+        return (foreign != null && (foreign.hasCsr() || foreign.hasPacked())) || isJniUsable();
+    }
+
+    static boolean isJniAvailable() {
+        LatticeNative.ensureLoaded();
+        return isJniUsable();
     }
 
     /**
      * Returns whether a fully described batch is large enough to justify one
-     * JNI crossing. Callers that have not materialized bit planes yet can use
+     * native crossing. Callers that have not materialized bit planes yet can use
      * this gate from their behavior and requirement counts.
      */
     public static boolean shouldUseNative(int behaviorCount, int requirementCount) {
@@ -173,7 +181,7 @@ public final class NativeBrainEligibility {
 
     /**
      * Selects Native only when the evaluator has enough behavior/word work to
-     * amortize the JNI crossing. The requirement count remains a cheap guard
+     * amortize the native crossing. The requirement count remains a cheap guard
      * for CSR callers; packed callers are governed by the word-work threshold.
      */
     public static boolean shouldUseNative(int behaviorCount, int requirementCount, int memoryWordCount) {
@@ -197,35 +205,35 @@ public final class NativeBrainEligibility {
     public static boolean[] evaluate(Batch batch) {
         validate(batch);
         if (!shouldUseNative(batch.behaviorCount(), batch.requirementCount(), batch.memoryWordCount())) {
-            return javaEvaluateUnchecked(batch);
+            return javaEvaluateValidatedCsr(batch);
         }
 
         LatticeNative.ensureLoaded();
-        if (!isNativeUsable()) {
-            return javaEvaluateUnchecked(batch);
-        }
-
         try {
-            long[] output = reusableOutputBits(batch.behaviorCount());
-            nativeEvaluate(
-                    batch.entityCount(), batch.memoryTypeCount(), batch.memoryWordCount(),
-                    batch.registeredMemoryBits(), batch.presentMemoryBits(),
-                    batch.behaviorEntityIndices(), batch.requirementOffsets(),
-                    batch.requirementMemoryIds(), batch.requirementStatuses(), output);
-            return decodeBits(output, batch.behaviorCount());
+            ForeignEvaluator foreign = foreignEvaluator();
+            boolean useFfm = foreign != null && foreign.hasCsr();
+            if (useFfm || isJniUsable()) {
+                long[] output = reusableOutputBits(batch.behaviorCount());
+                if (useFfm) {
+                    foreign.evaluateCsr(batch, output);
+                } else {
+                    jniEvaluateValidatedCsrInto(batch, output);
+                }
+                return decodeBits(output, batch.behaviorCount());
+            }
         } catch (UnsatisfiedLinkError | RuntimeException exception) {
             disableNative(exception);
-            return javaEvaluateUnchecked(batch);
         }
+        return javaEvaluateValidatedCsr(batch);
     }
 
     /** Java reference implementation for parity tests and native fallback. */
     public static boolean[] javaEvaluate(Batch batch) {
         validate(batch);
-        return javaEvaluateUnchecked(batch);
+        return javaEvaluateValidatedCsr(batch);
     }
 
-    private static boolean[] javaEvaluateUnchecked(Batch batch) {
+    static boolean[] javaEvaluateValidatedCsr(Batch batch) {
         boolean[] output = new boolean[batch.behaviorCount()];
         int wordsPerEntity = batch.memoryWordCount();
         int[] behaviorEntityIndices = batch.behaviorEntityIndices();
@@ -288,7 +296,8 @@ public final class NativeBrainEligibility {
         return output;
     }
 
-    private static void javaEvaluatePackedIntoUnchecked(PackedBatch batch, long[] outputEligibleBits) {
+    // Explicit evaluator entry points accept prevalidated batches and output buffers.
+    static void javaEvaluatePreparedPackedInto(PackedBatch batch, long[] outputEligibleBits) {
         int outputWords = wordsForBehaviors(batch.behaviorCount());
         java.util.Arrays.fill(outputEligibleBits, 0, outputWords, 0L);
         int words = batch.memoryWordCount();
@@ -332,23 +341,46 @@ public final class NativeBrainEligibility {
     }
 
     private static void evaluatePackedIntoValidated(PackedBatch batch, long[] outputEligibleBits) {
-        if (!shouldUseNative(batch.behaviorCount(), batch.requirementCount(), batch.memoryWordCount())) {
-            javaEvaluatePackedIntoUnchecked(batch, outputEligibleBits);
-            return;
+        if (shouldUseNative(batch.behaviorCount(), batch.requirementCount(), batch.memoryWordCount())) {
+            LatticeNative.ensureLoaded();
+            try {
+                if (tryFfmEvaluatePreparedPackedInto(batch, outputEligibleBits)) return;
+                if (isJniUsable()) {
+                    jniEvaluatePreparedPackedInto(batch, outputEligibleBits);
+                    return;
+                }
+            } catch (UnsatisfiedLinkError | RuntimeException exception) {
+                disableNative(exception);
+            }
         }
-        LatticeNative.ensureLoaded();
-        if (!isNativeUsable()) {
-            javaEvaluatePackedIntoUnchecked(batch, outputEligibleBits);
-            return;
-        }
-        try {
-            nativeEvaluatePackedInto(batch.entityCount(), batch.memoryWordCount(), batch.behaviorCount(),
-                    batch.registeredMemoryBits(), batch.presentMemoryBits(), batch.behaviorEntityIndices(),
-                    batch.requiredRegisteredBits(), batch.requiredPresentBits(), batch.requiredAbsentBits(), outputEligibleBits);
-        } catch (UnsatisfiedLinkError | RuntimeException exception) {
-            disableNative(exception);
-            javaEvaluatePackedIntoUnchecked(batch, outputEligibleBits);
-        }
+        javaEvaluatePreparedPackedInto(batch, outputEligibleBits);
+    }
+
+    static boolean tryFfmEvaluatePreparedPackedInto(PackedBatch batch, long[] outputEligibleBits) {
+        ForeignEvaluator foreign = foreignEvaluator();
+        if (foreign == null || !foreign.hasPacked()) return false;
+        foreign.evaluatePacked(batch, outputEligibleBits);
+        return true;
+    }
+
+    static boolean tryFfmEvaluateValidatedCsrInto(Batch batch, long[] outputEligibleBits) {
+        ForeignEvaluator foreign = foreignEvaluator();
+        if (foreign == null || !foreign.hasCsr()) return false;
+        foreign.evaluateCsr(batch, outputEligibleBits);
+        return true;
+    }
+
+    // Forced JNI callers check isJniAvailable() before entering the evaluator.
+    static void jniEvaluatePreparedPackedInto(PackedBatch batch, long[] outputEligibleBits) {
+        nativeEvaluatePackedInto(batch.entityCount(), batch.memoryWordCount(), batch.behaviorCount(),
+                batch.registeredMemoryBits(), batch.presentMemoryBits(), batch.behaviorEntityIndices(),
+                batch.requiredRegisteredBits(), batch.requiredPresentBits(), batch.requiredAbsentBits(), outputEligibleBits);
+    }
+
+    static void jniEvaluateValidatedCsrInto(Batch batch, long[] outputEligibleBits) {
+        nativeEvaluate(batch.entityCount(), batch.memoryTypeCount(), batch.memoryWordCount(),
+                batch.registeredMemoryBits(), batch.presentMemoryBits(), batch.behaviorEntityIndices(),
+                batch.requirementOffsets(), batch.requirementMemoryIds(), batch.requirementStatuses(), outputEligibleBits);
     }
 
     private static long[] reusableOutputBits(int behaviorCount) {
@@ -368,7 +400,7 @@ public final class NativeBrainEligibility {
         }
     }
 
-    private static boolean[] decodeBits(long[] output, int behaviorCount) {
+    static boolean[] decodeBits(long[] output, int behaviorCount) {
         boolean[] decoded = new boolean[behaviorCount];
         for (int behavior = 0; behavior < behaviorCount; ++behavior) {
             decoded[behavior] = (output[behavior >>> 6] & (1L << (behavior & 63))) != 0L;
@@ -464,11 +496,15 @@ public final class NativeBrainEligibility {
         return (int)(((long)memoryTypeCount + 63L) >>> 6);
     }
 
-    private static int wordsForBehaviors(int behaviorCount) {
+    static int wordsForBehaviors(int behaviorCount) {
         return (int)(((long)behaviorCount + 63L) >>> 6);
     }
 
-    private static boolean isNativeUsable() {
+    private static ForeignEvaluator foreignEvaluator() {
+        return LatticeNative.isLoaded() && !nativeDisabled ? Foreign.EVALUATOR : null;
+    }
+
+    private static boolean isJniUsable() {
         if (!LatticeNative.isLoaded() || nativeDisabled) return false;
         if (nativeChecked) return nativeCompatible;
         synchronized (NativeBrainEligibility.class) {
@@ -493,6 +529,20 @@ public final class NativeBrainEligibility {
     private static void disableNative(Throwable throwable) {
         nativeDisabled = true;
         LatticeNative.logFallbackOnce("brain_eligibility", throwable.getMessage());
+    }
+
+    interface ForeignEvaluator {
+        boolean hasCsr();
+
+        boolean hasPacked();
+
+        void evaluateCsr(Batch batch, long[] outputEligibleBits);
+
+        void evaluatePacked(PackedBatch batch, long[] outputEligibleBits);
+    }
+
+    private static final class Foreign {
+        private static final ForeignEvaluator EVALUATOR = EntityForeign.load(ForeignEvaluator.class, "BrainEligibilityFfm");
     }
 
     private static native int nativeAbiVersion();

@@ -75,7 +75,14 @@ class CraftServerLinkedWorldMapParityTestSuite {
         assertEquals(List.of(replacement, second), server.getWorlds());
         assertSame(replacement, server.getWorld("AlPhA"));
         assertSame(replacement, server.getWorld(replacement.getUID()));
-        assertSame(first, server.getWorld(first.getUID()));
+        assertNull(server.getWorld(first.getUID()));
+
+        World restored = world("ALPHA", first.getUID());
+        server.addWorld(restored);
+        assertSame(restored, server.getWorld(first.getUID()));
+        assertNull(server.getWorld(replacement.getUID()));
+        assertEquals(List.of(restored, second), server.getWorlds());
+
         List<World> snapshot = server.getWorlds();
         snapshot.clear();
         assertEquals(2, server.getWorlds().size());
@@ -102,9 +109,13 @@ class CraftServerLinkedWorldMapParityTestSuite {
     }
 
     private static World world(String name) {
+        return world(name, UUID.randomUUID());
+    }
+
+    private static World world(String name, UUID uid) {
         World world = mock(World.class);
         when(world.getName()).thenReturn(name);
-        when(world.getUID()).thenReturn(UUID.randomUUID());
+        when(world.getUID()).thenReturn(uid);
         return world;
     }
 

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 26 Dec 2026 11:25:29 +0800
+Subject: [PATCH] Specialize absent Brain memory lookups
+
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index b6f2ca151b0ad4a7a2a3677cf3d8e241cf27db4b..4ecf0ff92bea71ce7b184cb59403db774315dbee 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -280,6 +280,15 @@ public class Brain<E extends LivingEntity> {
+         Optional<? extends ExpirableValue<?>> memory = this.latticeReadMemoryEntry(type);
+         return memory == null || memory.isEmpty() ? null : (U) memory.get().getValue();
+     }
++
++    public final boolean lattice$isInternalMemoryAbsent(MemoryModuleType<?> type) {
++        if (this.getClass() != Brain.class) {
++            Optional<?> memory = this.getMemoryInternal(type);
++            return memory != null && memory.isEmpty();
++        }
++        Optional<? extends ExpirableValue<?>> memory = this.latticeReadMemoryEntry(type);
++        return memory != null && (memory.isEmpty() || memory.get().getValue() == null);
++    }
+ 
+     private @Nullable Optional<? extends ExpirableValue<?>> latticeReadMemoryEntry(MemoryModuleType<?> type) {
+         return !this.latticeMemoryMapEscaped && type == MemoryModuleType.JOB_SITE
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+index 7e40f6032e250ffed7f22f80fdb7072f4c59342b..c0926d4f89e2ea393559217bb0446bb964947628 100644
+--- a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+@@ -522,8 +522,11 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+             if (this.lattice$kind == 1) {
+                 return brain.lattice$getInternalMemoryValueOrNull(this.lattice$memory);
+             }
++            if (this.lattice$kind == 2) {
++                return brain.lattice$isInternalMemoryAbsent(this.lattice$memory) ? Unit.INSTANCE : null;
++            }
+             Optional<Value> memory = brain.getMemoryInternal(this.lattice$memory);
+-            return memory == null || this.lattice$kind == 2 && memory.isPresent() ? null : memory;
++            return memory;
+         }
+ 
+         @SuppressWarnings("unchecked")
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java b/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
+index 2c7517c5b0d03c395562497983f277a86fb10531..a7abfae7748655a585f153c12c0f349b7aef6155 100644
+--- a/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/MemoryCondition.java
+@@ -30,6 +30,12 @@ public interface MemoryCondition<F extends K1, Value> {
+             return MemoryStatus.VALUE_ABSENT;
+         }
+ 
++        @Override
++        public @Nullable MemoryAccessor<Mu<Unit>, Value> lattice$createAccessor(Brain<?> brain) {
++            return brain.lattice$isInternalMemoryAbsent(this.memory)
++                ? new MemoryAccessor<>(brain, this.memory, Const.create(Unit.INSTANCE)) : null;
++        }
++
+         @Override
+         public MemoryAccessor<Mu<Unit>, Value> createAccessor(Brain<?> brain, Optional<Value> memory) {
+             return memory.isPresent() ? null : new MemoryAccessor<>(brain, this.memory, Const.create(Unit.INSTANCE));

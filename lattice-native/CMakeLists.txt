@@ -608,19 +608,29 @@ target_sources(lattice PRIVATE
 # ---------------------------------------------------------------------------
 target_sources(lattice PRIVATE
     src/world/entity/approach_target_sampler.cpp
+    src/world/entity/visibility_foreign.cpp
     src/world/entity/visibility_scan.cpp
+    src/world/entity/aabb_foreign.cpp
     src/world/entity/aabb_query.cpp
     src/world/entity/entity_query.cpp
-    src/world/entity/collision_sweep.cpp
-    src/world/entity/los.cpp
     src/world/entity/entity_query_foreign.cpp
+    src/world/entity/collision_sweep.cpp
+    src/world/entity/collision_foreign.cpp
+    src/world/entity/los.cpp
+    src/world/entity/los_foreign.cpp
     src/world/entity/pathfinder.cpp
+    src/world/entity/pathfinder_service.cpp
+    src/world/entity/pathfinder_foreign.cpp
     src/world/entity/biological_ai.cpp
+    src/world/entity/biological_ai_foreign.cpp
     src/world/entity/brain_eligibility.cpp
+    src/world/entity/brain_eligibility_foreign.cpp
     src/world/entity/flee_target_sampler.cpp
     src/world/entity/home_target_sampler.cpp
     src/world/entity/water_target_sampler.cpp
+    src/world/entity/target_samplers_foreign.cpp
     src/world/entity/spawn_filter.cpp
+    src/world/entity/spawn_filter_foreign.cpp
     jni/biological_ai.cpp
     jni/brain_eligibility.cpp
     jni/entity_query.cpp
@@ -628,6 +638,16 @@ target_sources(lattice PRIVATE
     jni/los.cpp
     jni/pathfinder.cpp
 )
+
+# The service reports allocation and generation errors across both ABI adapters.
+if(NOT MSVC)
+    set_source_files_properties(
+        jni/pathfinder.cpp
+        src/world/entity/pathfinder_service.cpp
+        src/world/entity/pathfinder_foreign.cpp
+        PROPERTIES COMPILE_OPTIONS "-fexceptions"
+    )
+endif()
 
 # AVX2 specialisations (x86). Each TU compiled with -mavx2 / /arch:AVX2.
 # Conservative: no FMA, lanes are __m256d (4 doubles).

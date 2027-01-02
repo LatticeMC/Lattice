@@ -1,7 +1,7 @@
 package com.latticemc.lattice.nativelib;
 
 /**
- * JNI wrapper for the batched mob-spawn candidate filter.
+ * Native wrapper for the batched mob-spawn candidate filter.
  *
  * <p>Composes three native checks per candidate:
  * <ol>
@@ -65,11 +65,36 @@ public final class NativeSpawnFilter {
                     entityAabbs, entityCount, playerXyz, playerCount,
                     maxSpawnDistanceSq, acceptable);
         }
+        ForeignFilter foreign = foreignFilter();
+        if (foreign != null) {
+            return foreign.filter(candidateXyz, candidateCount, candidateDims,
+                    sectionStorages, sectionElementBits, sectionPassMasks, sectionCount, sectionBaseY,
+                    entityAabbs, entityCount, playerXyz, playerCount, maxSpawnDistanceSq, acceptable);
+        }
         return nativeFilterCandidates(candidateXyz, candidateCount, candidateDims,
                 sectionStorages, sectionElementBits, sectionPassMasks,
                 sectionCount, sectionBaseY,
                 entityAabbs, entityCount, playerXyz, playerCount,
                 maxSpawnDistanceSq, acceptable);
+    }
+
+    static ForeignFilter foreignFilter() {
+        if (!LatticeNative.isLoaded()) return null;
+        ForeignFilter filter = Foreign.FILTER;
+        return filter != null && filter.isAvailable() ? filter : null;
+    }
+
+    private static final class Foreign {
+        static final ForeignFilter FILTER = EntityForeign.load(ForeignFilter.class, "SpawnFilterFfm");
+    }
+
+    interface ForeignFilter {
+        boolean isAvailable();
+
+        int filter(double[] candidateXyz, int candidateCount, double[] candidateDims,
+                   long[][] sectionStorages, int[] sectionElementBits, long[] sectionPassMasks,
+                   int sectionCount, int sectionBaseY, double[] entityAabbs, int entityCount,
+                   double[] playerXyz, int playerCount, double maxSpawnDistanceSq, long[] acceptable);
     }
 
     // ---- Java fallback (minimal — player distance + entity clearance only) ----
@@ -136,7 +161,7 @@ public final class NativeSpawnFilter {
 
     // ---- Native entry point ----
 
-    private static native int nativeFilterCandidates(
+    static native int nativeFilterCandidates(
             double[] candidateXyz, int candidateCount,
             double[] candidateDims,
             Object[] sectionStorages,

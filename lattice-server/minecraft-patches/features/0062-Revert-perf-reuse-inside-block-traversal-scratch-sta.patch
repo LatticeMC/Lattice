@@ -6,7 +6,7 @@ Subject: [PATCH] Revert "perf: reuse inside-block traversal scratch state"
 This reverts commit fb0427bdce6fad73931ac95bfd53a28ff39d9d8b.
 
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1a177c2d5 100644
+index 59e8023f063358551532e5ec061e101970dca1e4..e637812703871ffa1936243c53ef97d129ae48ca 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -344,10 +344,6 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
@@ -44,7 +44,8 @@ index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1
 -            } else {
 -                traversalScratch = new LongOpenHashSet();
 -            }
--
++            LongSet set = this.visitedBlocks;
+ 
 -            try {
 -                for (Entity.Movement movement : movements) {
 -                    Vec3 vec3 = movement.from;
@@ -58,8 +59,6 @@ index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1
 -                                i -= this.checkInsideBlocks(vec3, vec32, stepBasedCollector, visited, traversalScratch, i);
 -                                vec3 = vec32;
 -                            }
-+            LongSet set = this.visitedBlocks;
-+
 +            for (Entity.Movement movement : movements) {
 +                Vec3 vec3 = movement.from;
 +                Vec3 vec31 = movement.to().subtract(movement.from());
@@ -133,7 +132,24 @@ index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1
 -                            if (flag1) {
 -                                this.debugBlockIntersection((ServerLevel)this.level(), pos.immutable(), false, false);
 -                            }
--
++        AtomicInteger atomicInteger = new AtomicInteger();
++        BlockGetter.forEachBlockIntersectedBetween(
++            from,
++            to,
++            aabb,
++            (pos, index) -> {
++                if (!this.isAlive()) {
++                    return false;
++                } else if (index >= maxSteps) {
++                    return false;
++                } else {
++                    atomicInteger.set(index);
++                    BlockState blockState = this.level().getBlockState(pos);
++                    if (blockState.isAir()) {
++                        if (flag1) {
++                            this.debugBlockIntersection((ServerLevel)this.level(), pos.immutable(), false, false);
++                        }
+ 
 -                            return true;
 -                        } else {
 -                            VoxelShape entityInsideCollisionShape = blockState.getEntityInsideCollisionShape(this.level(), pos, this);
@@ -156,24 +172,7 @@ index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1
 -                                        throw new ReportedException(crashReport);
 -                                    }
 -                                }
-+        AtomicInteger atomicInteger = new AtomicInteger();
-+        BlockGetter.forEachBlockIntersectedBetween(
-+            from,
-+            to,
-+            aabb,
-+            (pos, index) -> {
-+                if (!this.isAlive()) {
-+                    return false;
-+                } else if (index >= maxSteps) {
-+                    return false;
-+                } else {
-+                    atomicInteger.set(index);
-+                    BlockState blockState = this.level().getBlockState(pos);
-+                    if (blockState.isAir()) {
-+                        if (flag1) {
-+                            this.debugBlockIntersection((ServerLevel)this.level(), pos.immutable(), false, false);
-+                        }
- 
+-
 -                                if (flag3) {
 +                        return true;
 +                    } else {
@@ -235,7 +234,7 @@ index c02a3bff42be007adcc7f881aef1a780c20667b7..4e219f443478e96423c5b6d9d8f6f3e1
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean inBlock, boolean inFluid) {
 diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
-index e9b99b243816300ce553b31ec50d4a58055c0930..8a21910fe7ed61c903c4f36fced63b179ace4577 100644
+index bb899164e1118d6ef6453e5ecc0f6b21a024983e..b5032689b0c43b530aed6bfdee19abdc991ea495 100644
 --- a/net/minecraft/world/level/BlockGetter.java
 +++ b/net/minecraft/world/level/BlockGetter.java
 @@ -210,21 +210,6 @@ public interface BlockGetter extends LevelHeightAccessor {

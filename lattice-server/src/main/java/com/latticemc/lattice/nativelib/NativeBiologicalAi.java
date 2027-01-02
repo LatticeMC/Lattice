@@ -77,6 +77,27 @@ public final class NativeBiologicalAi {
 
     private NativeBiologicalAi() {}
 
+    interface ForeignDecision {
+        boolean isAvailable();
+
+        Decision decide(Species species, Profile profile, float healthRatio, float energyRatio,
+                        float aggression, float attackRange, boolean isOnFire, boolean canAttack,
+                        boolean canConsumeFood, float ambientDanger, boolean hasShelter,
+                        boolean canIdleSafely, boolean canPathToFood, Stimulus[] stimuli);
+    }
+
+    private static final class ForeignHolder {
+        private static final ForeignDecision DECIDE = EntityForeign.load(ForeignDecision.class, "BiologicalAiFfm");
+    }
+
+    static ForeignDecision foreignDecision() {
+        return ForeignHolder.DECIDE;
+    }
+
+    static int probeNativeAbiVersion() {
+        return nativeAbiVersion();
+    }
+
     public static boolean isAvailable() {
         LatticeNative.ensureLoaded();
         return isNativeUsable();
@@ -103,6 +124,12 @@ public final class NativeBiologicalAi {
         }
         if (useNative && isNativeUsable()) {
             try {
+                final Decision foreign = ffmDecideWrapper(healthRatio, energyRatio, aggression, attackRange,
+                        isOnFire, canAttack, canConsumeFood,
+                        ambientDanger, hasShelter, canIdleSafely, canPathToFood,
+                        safeStimuli, safeProfile);
+                if (foreign != null) return foreign;
+
                 return nativeDecideWrapper(healthRatio, energyRatio, aggression, attackRange,
                         isOnFire, canAttack, canConsumeFood,
                         ambientDanger, hasShelter, canIdleSafely, canPathToFood,
@@ -140,6 +167,12 @@ public final class NativeBiologicalAi {
         }
         if (useNative && isNativeUsable()) {
             try {
+                final Decision foreign = ffmDecideWrapper(healthRatio, energyRatio, aggression, attackRange,
+                        isOnFire, canAttack, canConsumeFood,
+                        ambientDanger, hasShelter, canIdleSafely, canPathToFood,
+                        safeStimuli, safeProfile);
+                if (foreign != null) return foreign;
+
                 return nativeDecideForSpeciesWrapper(safeSpecies,
                         healthRatio, energyRatio, aggression, attackRange,
                         isOnFire, canAttack, canConsumeFood,
@@ -255,6 +288,35 @@ public final class NativeBiologicalAi {
         return new Decision(Action.IDLE, -1, 0.1F, 0.0F, 0.0F);
     }
 
+    // 库加载后直接测量 FFM。没有对应绑定时返回 null。
+    static Decision ffmDecideWrapper(float healthRatio, float energyRatio, float aggression, float attackRange,
+                                     boolean isOnFire, boolean canAttack, boolean canConsumeFood,
+                                     float ambientDanger, boolean hasShelter, boolean canIdleSafely,
+                                     boolean canPathToFood, Stimulus[] stimuli, Profile profile) {
+        return ffmDecide(null, profile, healthRatio, energyRatio, aggression, attackRange,
+                isOnFire, canAttack, canConsumeFood, ambientDanger, hasShelter, canIdleSafely, canPathToFood, stimuli);
+    }
+
+    static Decision ffmDecideForSpeciesWrapper(Species species,
+                                               float healthRatio, float energyRatio, float aggression, float attackRange,
+                                               boolean isOnFire, boolean canAttack, boolean canConsumeFood,
+                                               float ambientDanger, boolean hasShelter, boolean canIdleSafely,
+                                               boolean canPathToFood, Stimulus[] stimuli) {
+        return ffmDecide(species, null, healthRatio, energyRatio, aggression, attackRange,
+                isOnFire, canAttack, canConsumeFood, ambientDanger, hasShelter, canIdleSafely, canPathToFood, stimuli);
+    }
+
+    private static Decision ffmDecide(Species species, Profile profile, float healthRatio, float energyRatio,
+                                     float aggression, float attackRange, boolean isOnFire, boolean canAttack,
+                                     boolean canConsumeFood, float ambientDanger, boolean hasShelter,
+                                     boolean canIdleSafely, boolean canPathToFood, Stimulus[] stimuli) {
+        if (!LatticeNative.isLoaded()) return null;
+        final ForeignDecision foreign = foreignDecision();
+        return foreign == null ? null : foreign.decide(species, profile, healthRatio, energyRatio, aggression,
+                attackRange, isOnFire, canAttack, canConsumeFood, ambientDanger, hasShelter,
+                canIdleSafely, canPathToFood, stimuli);
+    }
+
     static Decision nativeDecideWrapper(float healthRatio,
                                                 float energyRatio,
                                                 float aggression,
@@ -361,7 +423,7 @@ public final class NativeBiologicalAi {
         Stimulus best = null;
         float bestScore = Float.NEGATIVE_INFINITY;
         for (Stimulus stimulus : stimuli) {
-            if (stimulus.kind() != kind) continue;
+            if (stimulus == null || stimulus.kind() != kind) continue;
             if (requireVisible && !stimulus.visible()) continue;
             if (requireReachable && !stimulus.reachable()) continue;
             final float distance = clampNonNegative(stimulus.distance(), 0.0F);
@@ -382,7 +444,7 @@ public final class NativeBiologicalAi {
         return -1;
     }
 
-    private static Profile resolveProfile(Species species, Profile fallbackProfile) {
+    static Profile resolveProfile(Species species, Profile fallbackProfile) {
         if (fallbackProfile != null) return fallbackProfile;
         return switch (species) {
             case SHEEP -> BiologicalAiProfiles.SHEEP;
@@ -410,11 +472,13 @@ public final class NativeBiologicalAi {
 
     private static boolean isNativeUsable() {
         if (!LatticeNative.isLoaded() || nativeDisabled) return false;
+        final ForeignDecision foreign = foreignDecision();
+        if (foreign != null && foreign.isAvailable()) return true;
         if (nativeChecked) return nativeCompatible;
         synchronized (NativeBiologicalAi.class) {
             if (nativeChecked) return nativeCompatible;
             try {
-                final int actual = nativeAbiVersion();
+                final int actual = probeNativeAbiVersion();
                 nativeCompatible = actual == EXPECTED_NATIVE_ABI;
                 if (!nativeCompatible) {
                     LatticeNative.logFallbackOnce("biological_ai",

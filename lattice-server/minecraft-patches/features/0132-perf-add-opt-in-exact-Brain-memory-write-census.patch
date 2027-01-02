@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 6 Nov 2026 12:00:00 +0800
+Subject: [PATCH] perf: add opt-in exact Brain memory write census
+
+Count setMemoryInternal calls during each Brain tick and record per-Brain
+write-count and consecutive-writing-tick distributions.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 49d73554b84208ee8b489b8b5200f0c931487a3d..30b37c50e55d8dce5701f6f9ba9bb4171054bea4 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -10,6 +10,7 @@ import com.latticemc.lattice.util.collection.ActivityBitSet;
+ import com.latticemc.lattice.util.collection.ActivityRegistryIndex;
+ import com.latticemc.lattice.util.collection.BehaviorControlArraySet;
+ import com.latticemc.lattice.nativelib.NativeBrainEligibility;
++import com.latticemc.lattice.diagnostics.BrainMemoryWriteCensus;
+ import com.mojang.datafixers.util.Pair;
+ import com.mojang.logging.LogUtils;
+ import com.mojang.serialization.Codec;
+@@ -183,6 +184,7 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     public void clearMemories() {
++        if (BrainMemoryWriteCensus.isEnabled()) BrainMemoryWriteCensus.recordWrite(this);
+         this.memories.keySet().forEach(memoryModuleType -> this.memories.put((MemoryModuleType<?>)memoryModuleType, Optional.empty()));
+         this.latticeMemoryVersion++;
+         this.latticeNativeEligibilityPlan = null;
+@@ -207,6 +209,7 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     <U> void setMemoryInternal(MemoryModuleType<U> memoryType, Optional<? extends ExpirableValue<?>> memory) {
++        if (BrainMemoryWriteCensus.isEnabled()) BrainMemoryWriteCensus.recordWrite(this);
+         if (this.memories.containsKey(memoryType)) {
+             if (memory.isPresent() && this.isEmptyCollection(memory.get().getValue())) {
+                 this.eraseMemory(memoryType);
+@@ -472,10 +475,24 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     public void tick(ServerLevel level, E entity) {
+-        this.forgetOutdatedMemories();
+-        this.tickSensors(level, entity);
+-        this.startEachNonRunningBehavior(level, entity);
+-        this.tickEachRunningBehavior(level, entity);
++        if (!BrainMemoryWriteCensus.isEnabled()) {
++            this.forgetOutdatedMemories();
++            this.tickSensors(level, entity);
++            this.startEachNonRunningBehavior(level, entity);
++            this.tickEachRunningBehavior(level, entity);
++            return;
++        }
++        BrainMemoryWriteCensus.beginTick(this);
++        boolean completed = false;
++        try {
++            this.forgetOutdatedMemories();
++            this.tickSensors(level, entity);
++            this.startEachNonRunningBehavior(level, entity);
++            this.tickEachRunningBehavior(level, entity);
++            completed = true;
++        } finally {
++            BrainMemoryWriteCensus.endTick(this, !completed);
++        }
+     }
+ 
+     private void tickSensors(ServerLevel level, E brainHolder) {

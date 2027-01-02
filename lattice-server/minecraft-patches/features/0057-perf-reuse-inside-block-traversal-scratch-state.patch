@@ -5,7 +5,7 @@ Subject: [PATCH] perf: reuse inside-block traversal scratch state
 
 
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index 4e219f443478e96423c5b6d9d8f6f3e1a177c2d5..c02a3bff42be007adcc7f881aef1a780c20667b7 100644
+index df5587db3d7c31672134abf585f7ac391015af6c..e2110508f351aa4f2c14bd13c5667d8120e57cae 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -344,6 +344,10 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
@@ -234,7 +234,7 @@ index 4e219f443478e96423c5b6d9d8f6f3e1a177c2d5..c02a3bff42be007adcc7f881aef1a780
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean inBlock, boolean inFluid) {
 diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
-index 8a21910fe7ed61c903c4f36fced63b179ace4577..e9b99b243816300ce553b31ec50d4a58055c0930 100644
+index 607a49fb8568a53eff4b5e8d6b1f5dd25a5f4dfb..bb899164e1118d6ef6453e5ecc0f6b21a024983e 100644
 --- a/net/minecraft/world/level/BlockGetter.java
 +++ b/net/minecraft/world/level/BlockGetter.java
 @@ -219,9 +219,22 @@ public interface BlockGetter extends LevelHeightAccessor {
@@ -243,6 +243,7 @@ index 8a21910fe7ed61c903c4f36fced63b179ace4577..e9b99b243816300ce553b31ec50d4a58
              return true;
 -        } else {
 -            LongSet set = new LongOpenHashSet();
+-
 +        }
 +
 +        return forEachBlockIntersectedBetween(from, to, boundingBox, visitor, new LongOpenHashSet());
@@ -256,7 +257,7 @@ index 8a21910fe7ed61c903c4f36fced63b179ace4577..e9b99b243816300ce553b31ec50d4a58
 +                    return false;
 +                }
 +            }
- 
++
 +            return true;
 +        } else {
              for (BlockPos blockPos1 : BlockPos.betweenCornersInDirection(boundingBox.move(vec3.scale(-1.0)), vec3)) {

@@ -53,8 +53,9 @@ final class QueryFfm implements NativeEntityQuery.ForeignQuery {
 
         final int limitedCapacity = maxResults == 0 ? outputCapacity : Math.min(outputCapacity, maxResults);
         final int maxMatches = Math.min(entityCount, limitedCapacity);
-        // Aliased distance/ordinal writes can change later input reads. Keep the original ordinal offset.
-        final int nativeCapacity = sortByDistance && (positionsAlias || aabbsAlias) ? outputCapacity : limitedCapacity;
+        // Keep aliased input/output layouts intact; otherwise size native results to the populated prefix.
+        final int nativeCapacity = sortByDistance && (positionsAlias || aabbsAlias)
+                ? outputCapacity : Math.min(entityCount, limitedCapacity);
         final int allowedCount = allowedTypeIds == null ? 0 : allowedTypeIds.length;
         final long positionValues = (long) entityCount * POSITION_STRIDE;
         final long aabbValues = (long) entityCount * AABB_STRIDE;

@@ -1,6 +1,9 @@
 package com.latticemc.lattice.nativelib;
 
 public final class NativeApproachTargetSampler {
+    static final int CANDIDATE_STRIDE = 3;
+    static final int OBSTACLE_STRIDE = 6;
+
     private NativeApproachTargetSampler() {}
 
     public static boolean isAvailable() {
@@ -23,16 +26,23 @@ public final class NativeApproachTargetSampler {
         if (candidateCount < 0 || obstacleCount < 0) {
             throw new IllegalArgumentException("negative count");
         }
-        if (candidateCount > 0 && (candidateXyz == null || candidateXyz.length < candidateCount * 3)) {
+        if (candidateCount > 0 && (candidateXyz == null || candidateCount > candidateXyz.length / CANDIDATE_STRIDE)) {
             throw new IllegalArgumentException("candidate array too short");
         }
-        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleAabbs.length < obstacleCount * 6)) {
+        if (obstacleCount > 0 && (obstacleAabbs == null || obstacleCount > obstacleAabbs.length / OBSTACLE_STRIDE)) {
             throw new IllegalArgumentException("obstacle array too short");
         }
 
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount, obstacleCount)) {
             LatticeNative.ensureLoaded();
             if (LatticeNative.isLoaded()) {
+                ForeignSamplers foreign = foreignSamplers();
+                PreferredDistanceSampler sampler = foreign == null ? null : foreign.approach();
+                if (sampler != null) {
+                    return sampler.sample(candidateXyz, candidateCount,
+                            selfX, selfY, selfZ, targetX, targetY, targetZ,
+                            obstacleAabbs, obstacleCount, preferredDistance, minClearance);
+                }
                 return nativeSampleApproachTarget(candidateXyz, candidateCount,
                         selfX, selfY, selfZ,
                         targetX, targetY, targetZ,
@@ -117,7 +127,32 @@ public final class NativeApproachTargetSampler {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    private static native int nativeSampleApproachTarget(
+    // Called after the native library has loaded, so symbol misses can be cached.
+    static ForeignSamplers foreignSamplers() {
+        return ForeignHolder.SAMPLERS;
+    }
+
+    private static final class ForeignHolder {
+        private static final ForeignSamplers SAMPLERS = EntityForeign.load(ForeignSamplers.class, "TargetSamplersFfm");
+    }
+
+    // A missing symbol leaves just that sampler on JNI. Samplers accept prevalidated array prefixes.
+    interface ForeignSamplers {
+        PreferredDistanceSampler approach();
+        NativeFleeTargetSampler.FleeSampler flee();
+        PreferredDistanceSampler home();
+        NativeWaterTargetSampler.WaterSampler water();
+    }
+
+    @FunctionalInterface
+    interface PreferredDistanceSampler {
+        int sample(double[] candidateXyz, int candidateCount,
+                   double selfX, double selfY, double selfZ,
+                   double targetX, double targetY, double targetZ,
+                   double[] obstacleAabbs, int obstacleCount, double preferredDistance, double minClearance);
+    }
+
+    static native int nativeSampleApproachTarget(
             double[] candidateXyz,
             int candidateCount,
             double selfX,

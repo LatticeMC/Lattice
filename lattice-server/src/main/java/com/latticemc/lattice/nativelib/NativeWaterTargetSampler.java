@@ -1,5 +1,9 @@
 package com.latticemc.lattice.nativelib;
 
+import static com.latticemc.lattice.nativelib.NativeApproachTargetSampler.CANDIDATE_STRIDE;
+
+import com.latticemc.lattice.nativelib.NativeApproachTargetSampler.ForeignSamplers;
+
 public final class NativeWaterTargetSampler {
     private NativeWaterTargetSampler() {}
 
@@ -18,7 +22,7 @@ public final class NativeWaterTargetSampler {
         if (candidateCount < 0) {
             throw new IllegalArgumentException("negative count");
         }
-        if (candidateCount > 0 && (candidateXyz == null || candidateXyz.length < candidateCount * 3)) {
+        if (candidateCount > 0 && (candidateXyz == null || candidateCount > candidateXyz.length / CANDIDATE_STRIDE)) {
             throw new IllegalArgumentException("candidate array too short");
         }
         if (candidateCount > 0 && (candidateIsWater == null || candidateIsWater.length < candidateCount)) {
@@ -29,6 +33,11 @@ public final class NativeWaterTargetSampler {
             LatticeNative.ensureLoaded();
         }
         if (NativeTargetSamplerGate.shouldUseNative(candidateCount) && LatticeNative.isLoaded()) {
+            ForeignSamplers foreign = NativeApproachTargetSampler.foreignSamplers();
+            WaterSampler sampler = foreign == null ? null : foreign.water();
+            if (sampler != null) {
+                return sampler.sample(candidateXyz, candidateIsWater, candidateCount, selfX, selfY, selfZ, preferWater);
+            }
             return nativeSampleWaterTarget(candidateXyz, candidateIsWater, candidateCount,
                     selfX, selfY, selfZ, preferWater);
         }
@@ -64,7 +73,13 @@ public final class NativeWaterTargetSampler {
         return bestIndex;
     }
 
-    private static native int nativeSampleWaterTarget(
+    @FunctionalInterface
+    interface WaterSampler {
+        int sample(double[] candidateXyz, boolean[] candidateIsWater, int candidateCount,
+                   double selfX, double selfY, double selfZ, boolean preferWater);
+    }
+
+    static native int nativeSampleWaterTarget(
             double[] candidateXyz,
             boolean[] candidateIsWater,
             int candidateCount,

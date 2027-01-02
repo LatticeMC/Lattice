@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Fri, 2 Oct 2026 06:11:32 +0800
+Subject: [PATCH] feat(worldgen): derive structure generation streams
+
+
+diff --git a/net/minecraft/world/level/levelgen/structure/Structure.java b/net/minecraft/world/level/levelgen/structure/Structure.java
+index 42f985fba425c715081678e9d9267b271502935a..87be3aa65208ddf74a42eef3fbf632968f44629f 100644
+--- a/net/minecraft/world/level/levelgen/structure/Structure.java
++++ b/net/minecraft/world/level/levelgen/structure/Structure.java
+@@ -95,9 +95,12 @@ public abstract class Structure {
+         Predicate<Holder<Biome>> validBiome
+     ) {
+         ProfiledDuration profiledDuration = JvmProfiler.INSTANCE.onStructureGenerate(chunkPos, level, structure);
+-        Structure.GenerationContext generationContext = new Structure.GenerationContext(
+-            registryAccess, chunkGenerator, biomeSource, randomState, structureTemplateManager, seed, chunkPos, heightAccessor, validBiome
+-        );
++        Structure.GenerationContext generationContext;
++        try (com.latticemc.lattice.worldgen.SeedProtection.Scope ignored = com.latticemc.lattice.worldgen.SeedProtection.enterStructure(structure.unwrapKey().map(key -> key.identifier().toString()).orElse(null))) {
++            generationContext = new Structure.GenerationContext(
++                registryAccess, chunkGenerator, biomeSource, randomState, structureTemplateManager, seed, chunkPos, heightAccessor, validBiome
++            );
++        }
+         Optional<Structure.GenerationStub> optional = this.findValidGenerationPoint(generationContext);
+         if (optional.isPresent()) {
+             StructurePiecesBuilder piecesBuilder = optional.get().getPiecesBuilder();

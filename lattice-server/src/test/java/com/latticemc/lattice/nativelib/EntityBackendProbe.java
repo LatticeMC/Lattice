@@ -232,9 +232,9 @@ public final class EntityBackendProbe {
             same("query-counted-fallback-latch", !has("query-counted-jni"),
                     staticBoolean(NativeEntityQuery.class, "countedNativeQueryUnavailable"));
         }
-        report("query", backend("query"), "unsorted production entry executes native ABI when loaded");
+        report("query", backend("query"), "explicit FFM capability and unsorted automatic output parity asserted separately");
         report("query-counted", has("query") ? "FFM" : has("query-counted-jni") ? "JNI" : "JAVA",
-                "optional counted JNI symbol asserted separately");
+                "capability, not selected backend; unsorted automatic output parity asserted separately");
     }
 
     private void collision() {

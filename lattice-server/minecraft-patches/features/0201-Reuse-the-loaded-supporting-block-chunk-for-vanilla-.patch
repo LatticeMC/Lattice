@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 06:10:00 +0800
+Subject: [PATCH] Reuse the loaded supporting block chunk for vanilla villagers
+
+Keep the current FULL chunk for the immediate state read on the server thread.
+Custom receivers, mutable positions and captured tree states retain Level dispatch.
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 47b87ef58aebc8c36a748ea9407b5143d2b473dd..fed413b8c8c0f04647e809570a1db9e6be1a34a6 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1504,12 +1504,26 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+     }
+ 
+     protected BlockPos getOnPos(float yOffset) {
+-        if (this.mainSupportingBlockPos.isPresent() && this.level().getChunkIfLoadedImmediately(this.mainSupportingBlockPos.get()) != null) { // Paper - ensure no loads
++        BlockPos loadedSupport;
++        net.minecraft.world.level.chunk.ChunkAccess supportingChunk;
++        if (this.mainSupportingBlockPos.isPresent() && (supportingChunk = this.level().getChunkIfLoadedImmediately(loadedSupport = this.mainSupportingBlockPos.get())) != null) { // Paper - ensure no loads
+             BlockPos blockPos = this.mainSupportingBlockPos.get();
+             if (!(yOffset > 1.0E-5F)) {
+                 return blockPos;
+             } else {
+-                BlockState blockState = this.level().getBlockState(blockPos);
++                Level supportingLevel = this.level();
++                BlockState blockState;
++                if (this.getClass() == net.minecraft.world.entity.npc.villager.Villager.class
++                    && supportingLevel.getClass() == ServerLevel.class
++                    && blockPos.getClass() == BlockPos.class
++                    && blockPos == loadedSupport
++                    && !supportingLevel.captureTreeGeneration
++                    && ((ServerLevel)supportingLevel).getServer().isSameThread()
++                    && supportingLevel.isInValidBounds(blockPos)) {
++                    blockState = supportingChunk.getBlockState(blockPos.getX(), blockPos.getY(), blockPos.getZ());
++                } else {
++                    blockState = supportingLevel.getBlockState(blockPos);
++                }
+                 // Lattice - Block subclasses can override the holder lookup used by tag checks.
+                 if (blockPos.getClass() == BlockPos.class
+                     && blockState != null

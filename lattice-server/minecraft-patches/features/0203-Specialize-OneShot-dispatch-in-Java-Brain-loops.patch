@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 12 Dec 2026 16:00:00 +0800
+Subject: [PATCH] Specialize OneShot dispatch in Java Brain loops
+
+Use OneShot's final lifecycle methods at the existing Java start and tick
+sites. Keep every status read, callback, live size check and running-counter
+update in place. Other controls retain interface dispatch, and the native
+eligibility start loop is unchanged.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 5591df961130dfd9594a5fd3db6dfd390c928eb5..b6f2ca151b0ad4a7a2a3677cf3d8e241cf27db4b 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -41,6 +41,7 @@ import net.minecraft.world.attribute.EnvironmentAttributeSystem;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.behavior.Behavior;
+ import net.minecraft.world.entity.ai.behavior.BehaviorControl;
++import net.minecraft.world.entity.ai.behavior.OneShot;
+ import net.minecraft.world.entity.ai.memory.ExpirableValue;
+ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+ import net.minecraft.world.entity.ai.memory.MemoryStatus;
+@@ -631,7 +632,12 @@ public class Brain<E extends LivingEntity> {
+             BehaviorControl<? super E>[] raw = behaviors.raw();
+             for (int behaviorIndex = 0; behaviorIndex < behaviors.size(); behaviorIndex++) {
+                 BehaviorControl<? super E> behavior = raw[behaviorIndex];
+-                if (behavior.getStatus() == Behavior.Status.STOPPED && behavior.tryStart(level, entity, gameTime)) {
++                if (behavior instanceof OneShot<?>) {
++                    OneShot<? super E> oneShot = (OneShot<? super E>)behavior;
++                    if (oneShot.getStatus() == Behavior.Status.STOPPED && oneShot.tryStart(level, entity, gameTime)) {
++                        behaviors.incrementRunning();
++                    }
++                } else if (behavior.getStatus() == Behavior.Status.STOPPED && behavior.tryStart(level, entity, gameTime)) {
+                     behaviors.incrementRunning();
+                 }
+             }
+@@ -688,7 +694,15 @@ public class Brain<E extends LivingEntity> {
+                 BehaviorControl<? super E>[] raw = behaviors.raw();
+                 for (int behaviorIndex = 0; behaviorIndex < behaviors.size(); behaviorIndex++) {
+                     BehaviorControl<? super E> behavior = raw[behaviorIndex];
+-                    if (behavior.getStatus() == Behavior.Status.RUNNING) {
++                    if (behavior instanceof OneShot<?>) {
++                        OneShot<? super E> oneShot = (OneShot<? super E>)behavior;
++                        if (oneShot.getStatus() == Behavior.Status.RUNNING) {
++                            oneShot.tickOrStop(level, entity, gameTime);
++                            if (oneShot.getStatus() == Behavior.Status.STOPPED) {
++                                behaviors.decrementRunning();
++                            }
++                        }
++                    } else if (behavior.getStatus() == Behavior.Status.RUNNING) {
+                         behavior.tickOrStop(level, entity, gameTime);
+                         if (behavior.getStatus() == Behavior.Status.STOPPED) {
+                             behaviors.decrementRunning();

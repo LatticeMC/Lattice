@@ -242,8 +242,6 @@ class CollisionMovementParityTestSuite {
         MockedStatic<NativeCollisionSweep> sweep = mockStatic(NativeCollisionSweep.class);
         sweep.when(NativeCollisionSweep::isAvailable).thenReturn(available);
         sweep.when(() -> NativeCollisionSweep.flattenAabbs(anyList())).thenCallRealMethod();
-        sweep.when(() -> NativeCollisionSweep.javaCalcMaxOffset(
-                anyInt(), any(double[].class), anyDouble(), any(double[].class), anyInt())).thenCallRealMethod();
         sweep.when(() -> NativeCollisionSweep.calcMaxOffset(
                 anyInt(), any(double[].class), anyDouble(), any(double[].class), anyInt()))
                 .thenAnswer(CollisionMovementParityTestSuite::javaOffset);
@@ -251,8 +249,23 @@ class CollisionMovementParityTestSuite {
     }
 
     private static double javaOffset(InvocationOnMock call) {
-        return NativeCollisionSweep.javaCalcMaxOffset(call.getArgument(0), call.getArgument(1),
-                call.getArgument(2), call.getArgument(3), call.getArgument(4));
+        final int axis = call.getArgument(0);
+        final double[] moving = call.getArgument(1);
+        double value = call.getArgument(2);
+        final double[] obstacles = call.getArgument(3);
+        final int count = call.getArgument(4);
+        final AABB current = new AABB(moving[0], moving[1], moving[2], moving[3], moving[4], moving[5]);
+        for (int i = 0; i < count; ++i) {
+            final int base = i * NativeCollisionSweep.AABB_STRIDE;
+            final AABB target = new AABB(obstacles[base], obstacles[base + 1], obstacles[base + 2],
+                    obstacles[base + 3], obstacles[base + 4], obstacles[base + 5]);
+            value = switch (axis) {
+                case 0 -> CollisionUtil.collideX(target, current, value);
+                case 1 -> CollisionUtil.collideY(target, current, value);
+                default -> CollisionUtil.collideZ(target, current, value);
+            };
+        }
+        return value;
     }
 
     private static Vec3 referenceMovement(Vec3 movement, AABB current, List<AABB> boxes, List<VoxelShape> voxels) {

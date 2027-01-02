@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Tue, 6 Oct 2026 12:00:00 +0800
+Subject: [PATCH] perf: exact random tick section sampling and block context
+
+
+diff --git a/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java b/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
+index f0b585cbd58da7e369ad59a4c26cd4ac3f8db6ec..636080bb08ddca794c90b9e47a920d6a6c55a5ff 100644
+--- a/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
++++ b/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
+@@ -11,7 +11,7 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.lighting.LightEngine;
+ 
+-public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock {
++public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock implements com.latticemc.lattice.world.LatticeTickingBlock {
+     protected SpreadingSnowyDirtBlock(BlockBehaviour.Properties properties) {
+         super(properties);
+     }
+@@ -73,7 +73,19 @@ public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock {
+         if (cachedBlockChunk == null) { // Is this needed?
+             return;
+         }
++        this.lattice$randomTickWithChunk(state, level, pos, random, cachedBlockChunk);
++    }
++
++    @Override
++    public void lattice$randomTick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random,
++                                   net.minecraft.world.level.chunk.LevelChunk chunk,
++                                   net.minecraft.world.level.chunk.LevelChunkSection section) {
++        if (this instanceof GrassBlock && level.paperConfig().tickRates.grassSpread != 1 && (level.paperConfig().tickRates.grassSpread < 1 || (net.minecraft.server.MinecraftServer.currentTick + pos.hashCode()) % level.paperConfig().tickRates.grassSpread != 0)) { return; }
++        this.lattice$randomTickWithChunk(state, level, pos, random, chunk);
++    }
+ 
++    private void lattice$randomTickWithChunk(BlockState state, ServerLevel level, BlockPos pos, RandomSource random,
++                                              net.minecraft.world.level.chunk.LevelChunk cachedBlockChunk) {
+         if (!canBeGrass(cachedBlockChunk, state, level, pos)) {
+             // Paper end - Perf: optimize dirt and snow spreading
+             // CraftBukkit start
