@@ -62,6 +62,11 @@ void sample_batch_avx2(const OctavePerlinNoiseSampler& s,
                        const double* x, const double* y, const double* z,
                        std::size_t count, double* out) noexcept;
 
+/// 固定 X/Z，逐项使用 Y 数组，保持 sample_batch 的逐点运算顺序。
+void sample_y_array(const OctavePerlinNoiseSampler& s,
+                    double x, const double* y, double z,
+                    std::size_t count, double* out) noexcept;
+
 void sample_y_column(const OctavePerlinNoiseSampler& s,
                      double x, double y0, double z, double dy,
                      std::size_t count, double* out) noexcept;

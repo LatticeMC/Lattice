@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sweepikun <laomgba@outlook.com>
+Date: Sat, 02 Jan 2027 12:00:00 +0800
+Subject: [PATCH] Scalarize fluid push accumulation
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5036,7 +5036,9 @@
+         final boolean isPushable = this.isPushedByFluid();
+         final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+ 
+-        Vec3 pushVector = Vec3.ZERO;
++        double pushX = 0.0;
++        double pushY = 0.0;
++        double pushZ = 0.0;
+         double totalPushes = 0.0;
+         double maxHeightDiff = 0.0;
+         boolean inFluid = false;
+@@ -5113,25 +5115,27 @@
+ 
+                     ++totalPushes;
+ 
+-                    final Vec3 flow = fluidState.getFlow(world, mutablePos);
++                    Vec3 flow = fluidState.getFlow(world, mutablePos);
+ 
+                     if (maxHeightDiff < 0.4) {
+-                        pushVector = pushVector.add(flow.scale(maxHeightDiff));
+-                    } else {
+-                        pushVector = pushVector.add(flow);
++                        flow = flow.scale(maxHeightDiff);
+                     }
++                    pushX += flow.x;
++                    pushY += flow.y;
++                    pushZ += flow.z;
+                 }
+             }
+         }
+ 
+         this.setFluidHeight(fluid, maxHeightDiff);
+ 
+-        if (pushVector == Vec3.ZERO) {
++        if (totalPushes == 0.0) {
+             return inFluid;
+         }
+ 
+-        // note: totalPushes != 0 as pushVector was changed
+-        pushVector = pushVector.scale(1.0 / totalPushes);
++        // Lattice - keep the original arithmetic order without a vector per fluid block.
++        final double inversePushes = 1.0 / totalPushes;
++        Vec3 pushVector = new Vec3(pushX * inversePushes, pushY * inversePushes, pushZ * inversePushes);
+         final Vec3 currMovement = this.getDeltaMovement();
+ 
+         if (!((Entity)(Object)this instanceof Player)) {

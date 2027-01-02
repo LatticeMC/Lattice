@@ -34,6 +34,11 @@ struct DoublePerlinBatchScratch {
         second.resize(count);
     }
 
+    void resize_y_array(std::size_t count) {
+        scaled_y.resize(count);
+        second.resize(count);
+    }
+
     void resize_second(std::size_t count) {
         second.resize(count);
     }
@@ -87,6 +92,24 @@ void sample_batch(const DoublePerlinNoiseSampler& s,
     }
 #endif
     sample_batch_scalar(s, x, y, z, count, out);
+}
+
+void sample_y_array(const DoublePerlinNoiseSampler& s,
+                    double x, const double* y, double z,
+                    std::size_t count, double* out) noexcept {
+    if (!y || !out) return;
+    if (count == 0) return;
+
+    DoublePerlinBatchScratch& scratch = g_double_perlin_batch_scratch;
+    scratch.resize_y_array(count);
+    const double sx = x * kDomainScale;
+    const double sz = z * kDomainScale;
+    for (std::size_t i = 0; i < count; ++i) {
+        scratch.scaled_y[i] = y[i] * kDomainScale;
+    }
+    sample_y_array(s.first, x, y, z, count, out);
+    sample_y_array(s.second, sx, scratch.scaled_y.data(), sz, count, scratch.second.data());
+    for (std::size_t i = 0; i < count; ++i) out[i] = (out[i] + scratch.second[i]) * s.amplitude;
 }
 
 void sample_y_column_scalar(const DoublePerlinNoiseSampler& s,

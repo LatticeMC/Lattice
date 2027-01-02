@@ -730,7 +730,16 @@ struct BatchState {
             if (active == 0) return;
             if (node.kind == NodeKind::kInterpolatedNoise)
                 noise::sample_batch(*node.interp_noise_ptr, x, y, z, active, output);
-            else noise::sample_batch(*node.noise_ptr, x, y, z, active, output);
+            else {
+                // 逐点 Y 保留原变换顺序，定 X/Z 的完整四点组复用列内核。
+                bool same_xz = active == 4;
+                for (std::size_t i = 1; same_xz && i < active; ++i) {
+                    same_xz = std::bit_cast<std::uint64_t>(x[i]) == std::bit_cast<std::uint64_t>(x[0])
+                        && std::bit_cast<std::uint64_t>(z[i]) == std::bit_cast<std::uint64_t>(z[0]);
+                }
+                if (same_xz) noise::sample_y_array(*node.noise_ptr, x[0], y, z[0], active, output);
+                else noise::sample_batch(*node.noise_ptr, x, y, z, active, output);
+            }
             for (std::size_t i = 0; i < active; ++i) {
                 scratch.memo[slot * 4u + lanes[i]] = detail::finish_noise(node, output[i], scales[i]);
                 scratch.ready[slot] |= static_cast<std::uint8_t>(1u << lanes[i]);

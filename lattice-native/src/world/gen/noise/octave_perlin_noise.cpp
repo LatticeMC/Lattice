@@ -31,6 +31,11 @@ struct OctaveBatchScratch {
         tmp.resize(count);
     }
 
+    void resize_y_array(std::size_t count) {
+        y.resize(count);
+        tmp.resize(count);
+    }
+
     void resize_tmp(std::size_t count) {
         tmp.resize(count);
     }
@@ -202,6 +207,34 @@ void sample_batch(const OctavePerlinNoiseSampler& s,
     }
 #endif
     sample_batch_scalar(s, x, y, z, count, out);
+}
+
+void sample_y_array(const OctavePerlinNoiseSampler& s,
+                    double x, const double* y, double z,
+                    std::size_t count, double* out) noexcept {
+    if (!y || !out) return;
+    std::fill(out, out + count, 0.0);
+    if (count == 0 || s.octave_count == 0 || !s.octaves || !s.amplitudes) return;
+
+    OctaveBatchScratch& scratch = g_octave_batch_scratch;
+    scratch.resize_y_array(count);
+    double freq = s.lacunarity;
+    double amp = s.persistence;
+    for (std::size_t octave = 0; octave < s.octave_count; ++octave) {
+        const double amplitude = s.amplitudes[octave];
+        if (amplitude != 0.0) {
+            const double fx = maintain_precision(x * freq);
+            const double fz = maintain_precision(z * freq);
+            for (std::size_t i = 0; i < count; ++i) {
+                scratch.y[i] = maintain_precision(y[i] * freq);
+            }
+            sample_y_array(s.octaves[octave], fx, scratch.y.data(), fz, count, scratch.tmp.data());
+            const double scale = amplitude * amp;
+            for (std::size_t i = 0; i < count; ++i) out[i] += scale * scratch.tmp[i];
+        }
+        freq *= 2.0;
+        amp *= 0.5;
+    }
 }
 
 void sample_y_column_scalar(const OctavePerlinNoiseSampler& s,

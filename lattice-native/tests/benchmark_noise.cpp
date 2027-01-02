@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,9 @@ using Clock = std::chrono::steady_clock;
 
 struct Options {
     std::string tier = "auto";
+    std::string y_array_screen;
+    std::string screen_scenario = "regular";
+    bool counts_specified = false;
     int warmup = 5;
     int samples = 15;
     std::size_t target_points = 200000;
@@ -81,7 +86,15 @@ Options parse_options(int argc, char** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view argument(argv[i]);
-        if (argument.starts_with("--tier=")) {
+        if (argument.starts_with("--y-array-screen=")) {
+            options.y_array_screen = std::string(argument.substr(17));
+            if (options.y_array_screen.empty()) {
+                std::cerr << "invalid y-array screen mode: empty\n";
+                std::exit(2);
+            }
+        } else if (argument.starts_with("--screen-scenario=")) {
+            options.screen_scenario = std::string(argument.substr(18));
+        } else if (argument.starts_with("--tier=")) {
             options.tier = std::string(argument.substr(7));
         } else if (argument.starts_with("--warmup=")) {
             options.warmup = static_cast<int>(parse_size(argument.substr(9), options.warmup));
@@ -93,10 +106,23 @@ Options parse_options(int argc, char** argv) {
             options.heavy_target_points = parse_size(argument.substr(22), options.heavy_target_points);
         } else if (argument.starts_with("--counts=")) {
             options.counts = parse_counts(argument.substr(9));
+            options.counts_specified = true;
         } else {
             std::cerr << "unknown argument: " << argument << '\n';
             std::exit(2);
         }
+    }
+    if (!options.y_array_screen.empty()) {
+        if (options.y_array_screen != "baseline" && options.y_array_screen != "candidate") {
+            std::cerr << "invalid y-array screen mode: " << options.y_array_screen << '\n';
+            std::exit(2);
+        }
+        if (options.screen_scenario != "regular" && options.screen_scenario != "irregular"
+            && options.screen_scenario != "wrap" && options.screen_scenario != "same-point") {
+            std::cerr << "invalid screen scenario: " << options.screen_scenario << '\n';
+            std::exit(2);
+        }
+        if (!options.counts_specified) options.counts = {4};
     }
     options.warmup = std::max(options.warmup, 0);
     options.samples = std::max(options.samples, 1);
@@ -278,6 +304,195 @@ bool run_column_case(std::string_view algorithm, const Options& options,
     return parity.max_abs_error <= kParityTolerance;
 }
 
+constexpr std::size_t kYArrayFixtureCount = 32;
+constexpr std::uint64_t kYArrayChecksumSeed = 14695981039346656037ULL;
+constexpr std::uint64_t kYArrayChecksumMultiplier = 1099511628211ULL;
+volatile std::uint64_t g_y_array_sink = 0;
+
+struct YArrayFixture {
+    double x;
+    double z;
+    std::vector<double> xs;
+    std::vector<double> ys;
+    std::vector<double> zs;
+    std::vector<double> expected;
+};
+
+std::array<YArrayFixture, kYArrayFixtureCount> make_y_array_fixtures(
+    std::size_t count, std::string_view scenario) {
+    std::array<YArrayFixture, kYArrayFixtureCount> fixtures;
+    for (std::size_t group = 0; group < fixtures.size(); ++group) {
+        auto& fixture = fixtures[group];
+        const double g = static_cast<double>(group);
+        fixture.x = 37.25 + g * 0.371;
+        fixture.z = 91.75 - g * 0.437;
+        if (scenario == "wrap") {
+            fixture.x += (group % 2 == 0 ? 1.0 : -1.0) * 33554432.0;
+            fixture.z -= (group % 3 == 0 ? 1.0 : -1.0) * 33554432.0;
+        }
+        fixture.xs.assign(count, fixture.x);
+        fixture.zs.assign(count, fixture.z);
+        fixture.ys.resize(count);
+        fixture.expected.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const double y0 = -23.5 + g * 0.193;
+            if (scenario == "same-point") {
+                fixture.ys[i] = y0;
+            } else if (scenario == "irregular") {
+                // count=4 也包含不等间距、乱序和重复 Y。
+                constexpr std::array<double, 8> offsets{
+                    0.0, 0.78125, -3.125, 0.78125, 9.875, -0.0625, 17.25, -11.5};
+                fixture.ys[i] = y0 + offsets[(i + group) % offsets.size()]
+                    + static_cast<double>(i / offsets.size()) * 0.193;
+            } else if (scenario == "wrap") {
+                const double sign = group % 2 == 0 ? 1.0 : -1.0;
+                const double boundary = sign * 16777216.0 * static_cast<double>(1 + group % 8);
+                switch (i % 4) {
+                    case 0:
+                        fixture.ys[i] = std::nextafter(boundary, -std::numeric_limits<double>::infinity());
+                        break;
+                    case 1: fixture.ys[i] = boundary; break;
+                    case 2:
+                        fixture.ys[i] = std::nextafter(boundary, std::numeric_limits<double>::infinity());
+                        break;
+                    default: fixture.ys[i] = -boundary + 0.125; break;
+                }
+            } else {
+                fixture.ys[i] = y0 + static_cast<double>(i) * 0.413;
+            }
+        }
+    }
+    return fixtures;
+}
+
+// 每批所有输出都经 volatile 读取后进入链式校验，调用边界禁止内联。
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+std::uint64_t consume_y_array_output(const volatile double* output, std::size_t count,
+                                     std::uint64_t checksum) noexcept {
+    for (std::size_t i = 0; i < count; ++i) {
+        const double value = output[i];
+        checksum = (checksum ^ std::bit_cast<std::uint64_t>(value)) * kYArrayChecksumMultiplier;
+    }
+    return checksum;
+}
+
+std::uint64_t replay_y_array_checksum(
+    const std::array<YArrayFixture, kYArrayFixtureCount>& fixtures,
+    std::size_t operations) noexcept {
+    std::uint64_t checksum = kYArrayChecksumSeed;
+    for (std::size_t operation = 0; operation < operations; ++operation) {
+        for (double value : fixtures[operation % fixtures.size()].expected) {
+            checksum = (checksum ^ std::bit_cast<std::uint64_t>(value)) * kYArrayChecksumMultiplier;
+        }
+    }
+    return checksum;
+}
+
+template <typename Sampler>
+bool run_y_array_screen_case(std::string_view algorithm, const Sampler& sampler,
+                             const Options& options, const lattice::cpu::Features& features,
+                             std::size_t count) {
+    auto fixtures = make_y_array_fixtures(count, options.screen_scenario);
+    std::vector<double> baseline(count), candidate(count), output(count);
+    for (std::size_t group = 0; group < fixtures.size(); ++group) {
+        auto& fixture = fixtures[group];
+        noise::sample_batch(sampler, fixture.xs.data(), fixture.ys.data(), fixture.zs.data(),
+                            count, baseline.data());
+        noise::sample_y_array(sampler, fixture.x, fixture.ys.data(), fixture.z,
+                              count, candidate.data());
+        for (std::size_t i = 0; i < count; ++i) {
+            fixture.expected[i] = noise::sample(sampler, fixture.x, fixture.ys[i], fixture.z);
+            const auto point_bits = std::bit_cast<std::uint64_t>(fixture.expected[i]);
+            const auto baseline_bits = std::bit_cast<std::uint64_t>(baseline[i]);
+            const auto candidate_bits = std::bit_cast<std::uint64_t>(candidate[i]);
+            if (point_bits != baseline_bits || baseline_bits != candidate_bits) {
+                std::cerr << "Y_ARRAY_PARITY {\"algorithm\":\"" << algorithm
+                          << "\",\"scenario\":\"" << options.screen_scenario
+                          << "\",\"count\":" << count << ",\"fixture\":" << group
+                          << ",\"point\":" << i << ",\"pointBits\":\"" << point_bits
+                          << "\",\"baselineBits\":\"" << baseline_bits
+                          << "\",\"candidateBits\":\"" << candidate_bits << "\"}\n";
+                return false;
+            }
+        }
+    }
+    // 每个样本至少遍历一整组夹具，随后按相同顺序整组重复。
+    const std::size_t rounds = std::max<std::size_t>(1, options.target_points / count / fixtures.size());
+    const std::size_t operations = rounds * fixtures.size();
+    const std::uint64_t expected_checksum = replay_y_array_checksum(fixtures, operations);
+    const bool use_candidate = options.y_array_screen == "candidate";
+    const std::string kernel_actual_tier = expected_path(use_candidate ? "octave" : algorithm, count, features);
+    const auto batch = [&](const YArrayFixture& fixture) {
+        if (use_candidate) {
+            noise::sample_y_array(sampler, fixture.x, fixture.ys.data(), fixture.z, count, output.data());
+        } else {
+            noise::sample_batch(sampler, fixture.xs.data(), fixture.ys.data(), fixture.zs.data(),
+                                count, output.data());
+        }
+    };
+    const auto measure_phase = [&](std::string_view phase, int samples) {
+        for (int sample = 0; sample < samples; ++sample) {
+            std::uint64_t checksum = kYArrayChecksumSeed;
+            const auto start = Clock::now();
+            for (std::size_t operation = 0; operation < operations; ++operation) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                batch(fixtures[operation % fixtures.size()]);
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                checksum = consume_y_array_output(output.data(), count, checksum);
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+            g_y_array_sink = checksum;
+            std::cout << "Y_ARRAY_SAMPLE {\"schemaVersion\":1,\"fixtureVersion\":1,\"algorithm\":\""
+                      << algorithm << "\",\"mode\":\"" << options.y_array_screen
+                      << "\",\"scenario\":\"" << options.screen_scenario
+                      << "\",\"count\":" << count << ",\"fixtureCount\":" << fixtures.size()
+                      << ",\"phase\":\"" << phase << "\",\"sample\":" << sample
+                      << ",\"operations\":" << operations << ",\"points\":" << operations * count
+                      << ",\"targetPoints\":" << options.target_points
+                      << ",\"elapsedNs\":" << elapsed << ",\"checksum\":\"" << checksum
+                      << "\",\"expectedChecksum\":\"" << expected_checksum
+                      << "\",\"requestedTier\":\"" << options.tier
+                      << "\",\"effectiveTier\":\"" << effective_tier(features)
+                      << "\",\"kernelActualTier\":\"" << kernel_actual_tier
+                      << "\",\"requestedSupported\":" << (requested_tier_supported(features) ? "true" : "false")
+                      << ",\"bitwise\":true,\"checksumMatches\":" << (checksum == expected_checksum ? "true" : "false")
+                      << "}\n";
+            if (checksum != expected_checksum) {
+                std::cerr << "y-array screen timed checksum mismatch\n";
+                return false;
+            }
+        }
+        return true;
+    };
+    return measure_phase("warmup", options.warmup) && measure_phase("measurement", options.samples);
+}
+
+int run_y_array_screen(const Options& options, const lattice::cpu::Features& features) {
+    OctaveBundle octave = make_octaves(8, 0x31);
+    OctaveBundle first = make_octaves(4, 0x11);
+    OctaveBundle second = make_octaves(4, 0x71);
+    octave.refresh();
+    first.refresh();
+    second.refresh();
+    const noise::DoublePerlinNoiseSampler double_perlin{
+        first.sampler, second.sampler, noise::create_amplitude(4)};
+    std::cout << "Y_ARRAY_SCREEN {\"schemaVersion\":1,\"checksumSeed\":\"" << kYArrayChecksumSeed
+              << "\",\"checksumMultiplier\":\"" << kYArrayChecksumMultiplier
+              << "\",\"checksumRule\":\"xor-output-u64-then-multiply-mod-2^64\","
+                 "\"fixtureOrder\":\"0..31-repeat\",\"operationsUnit\":\"batch-calls\"}\n";
+    for (std::size_t count : options.counts) {
+        if (!run_y_array_screen_case("octave", octave.sampler, options, features, count)
+            || !run_y_array_screen_case("double-perlin", double_perlin, options, features, count)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -287,6 +502,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const lattice::cpu::Features& features = lattice::cpu::initialize();
+    if (!options.y_array_screen.empty()) return run_y_array_screen(options, features);
     std::cout << "cpu," << lattice::cpu::summary() << '\n';
     std::cout << "algorithm,operation,requested-tier,effective-tier,requested-supported,expected-path,count,warmup,samples,p50-ns/point,p95-ns/point,points/s,checksum,bitwise,max-abs-error\n";
 

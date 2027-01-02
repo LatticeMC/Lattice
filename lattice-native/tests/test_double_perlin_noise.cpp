@@ -1,9 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "lattice/dispatch.hpp"
@@ -91,6 +93,72 @@ TEST_CASE("double_perlin: create_amplitude returns octaves/6") {
     CHECK(create_amplitude(0) == 0.0);
     CHECK(create_amplitude(6) == doctest::Approx(1.0).epsilon(1e-15));
     CHECK(create_amplitude(3) == doctest::Approx(0.5).epsilon(1e-15));
+}
+
+TEST_CASE("double_perlin: explicit Y arrays preserve domain scaling and scratch reuse bits") {
+    const std::array<PerlinNoiseSampler, 5> octaves{{
+        oct(0x17, 0.5, -0.25, 0.75), oct(0x39, -1.125, 2.5, -3.75),
+        oct(0x5B, 7.25, -4.125, 1.5), oct(0x7D, -0.75, 8.25, -2.5),
+        oct(0x9F, 3.125, -6.5, 4.75),
+    }};
+    const std::array<double, 5> amplitudes{1.0, -0.75, 0.125, 0.5, -0.25};
+    const std::array<double, 5> sparse_amplitudes{0.0, -0.0, -0.5, 0.0, 0.25};
+    const std::array<double, 5> zero_amplitudes{};
+    const OctavePerlinNoiseSampler dense{octaves.data(), amplitudes.data(), 5, 0.123, 0.75};
+    const OctavePerlinNoiseSampler sparse{octaves.data(), sparse_amplitudes.data(), 5, 0.5, -1.125};
+    const OctavePerlinNoiseSampler lattice{octaves.data(), amplitudes.data(), 4, 1.0, 1.0};
+    const OctavePerlinNoiseSampler zero{octaves.data(), zero_amplitudes.data(), 5, 0.25, 1.0};
+    const std::array<DoublePerlinNoiseSampler, 8> samplers{{
+        {dense, sparse, 1.125}, {lattice, dense, -0.75}, {dense, sparse, -0.0},
+        {zero, zero, 1.0}, {{}, dense, 0.5}, {dense, {}, 0.5}, {},
+        {{nullptr, amplitudes.data(), 5, 1.0, 1.0},
+         {octaves.data(), nullptr, 5, 1.0, 1.0}, 1.0},
+    }};
+    constexpr double wrap = 16777216.0;
+    const double infinity = std::numeric_limits<double>::infinity();
+    const std::array<double, 19> coordinates{
+        -7.125, 0.25, -0.0, 0.0, 3.7, -0.875,
+        std::nextafter(0.25, -infinity), std::nextafter(0.25, infinity),
+        -2.0, std::nextafter(-2.0, -infinity), std::nextafter(-2.0, infinity),
+        wrap, std::nextafter(wrap, -infinity), std::nextafter(wrap, infinity),
+        -wrap, std::nextafter(-wrap, -infinity), std::nextafter(-wrap, infinity),
+        wrap / kDomainScale, std::nextafter(wrap / kDomainScale, infinity),
+    };
+    const std::array<std::array<double, 2>, 4> columns{{
+        {1.25, -2.5}, {-0.0, 0.0}, {-0.5, -0.75},
+        {std::nextafter(wrap, infinity), std::nextafter(-wrap, -infinity)},
+    }};
+    constexpr double sentinel = -987654.25;
+    for (std::size_t configuration = 0; configuration < samplers.size(); ++configuration) {
+        const auto& sampler = samplers[configuration];
+        for (const auto& column : columns) {
+            std::size_t repetition = 0;
+            for (const std::size_t count : {0u, 49u, 1u, 3u, 4u, 5u, 49u, 4u}) {
+                INFO("configuration=", configuration, " count=", count, " repetition=", repetition);
+                std::array<double, 49> x{}, y{}, z{}, batch{}, scalar{};
+                std::array<double, 51> actual;
+                actual.fill(sentinel);
+                x.fill(column[0]); z.fill(column[1]);
+                for (std::size_t i = 0; i < y.size(); ++i)
+                    y[i] = coordinates[(i * 7 + repetition) % coordinates.size()];
+                const auto original_y = y;
+                sample_batch(sampler, x.data(), y.data(), z.data(), count, batch.data());
+                sample_y_array(sampler, column[0], y.data(), column[1], count, actual.data() + 1);
+                sample_batch_scalar(sampler, x.data(), y.data(), z.data(), count, scalar.data());
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto expected = std::bit_cast<std::uint64_t>(sample(sampler, x[i], y[i], z[i]));
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == expected);
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == std::bit_cast<std::uint64_t>(batch[i]));
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == std::bit_cast<std::uint64_t>(scalar[i]));
+                }
+                for (std::size_t i = 0; i < y.size(); ++i)
+                    CHECK(std::bit_cast<std::uint64_t>(y[i]) == std::bit_cast<std::uint64_t>(original_y[i]));
+                CHECK(actual.front() == sentinel);
+                for (std::size_t i = count + 1; i < actual.size(); ++i) CHECK(actual[i] == sentinel);
+                ++repetition;
+            }
+        }
+    }
 }
 
 #if defined(LATTICE_TEST_HAS_DOUBLE_PERLIN_AVX2)

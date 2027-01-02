@@ -1,8 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "world/gen/noise/octave_perlin_noise.hpp"
@@ -22,6 +25,73 @@ PerlinNoiseSampler make_octave(double ox, double oy, double oz, std::uint8_t see
 }
 
 } // namespace
+
+TEST_CASE("octave: explicit Y arrays preserve batch and point bits across scratch reuse") {
+    const std::array<PerlinNoiseSampler, 5> octaves{{
+        make_octave(0.5, -0.25, 0.75, 0x17),
+        make_octave(-1.125, 2.5, -3.75, 0x39),
+        make_octave(7.25, -4.125, 1.5, 0x5B),
+        make_octave(-0.75, 8.25, -2.5, 0x7D),
+        make_octave(3.125, -6.5, 4.75, 0x9F),
+    }};
+    const std::array<double, 5> dense{1.0, -0.75, 0.125, 0.5, -0.25};
+    const std::array<double, 5> sparse{0.0, -0.0, -0.5, 0.0, 0.25};
+    const std::array<double, 5> zero{};
+    const std::array<OctavePerlinNoiseSampler, 7> samplers{{
+        {octaves.data(), dense.data(), 5, 0.123, 0.75},
+        {octaves.data(), sparse.data(), 5, 0.5, -1.125},
+        {octaves.data(), dense.data(), 4, 1.0, 1.0},
+        {octaves.data(), zero.data(), 5, 0.25, 1.0},
+        {},
+        {nullptr, dense.data(), 5, 1.0, 1.0},
+        {octaves.data(), nullptr, 5, 1.0, 1.0},
+    }};
+    constexpr double wrap = 16777216.0;
+    const double infinity = std::numeric_limits<double>::infinity();
+    const std::array<double, 18> coordinates{
+        -7.125, 0.25, -0.0, 0.0, 3.7, -0.875,
+        std::nextafter(0.25, -infinity), std::nextafter(0.25, infinity),
+        -2.0, std::nextafter(-2.0, -infinity), std::nextafter(-2.0, infinity),
+        wrap, std::nextafter(wrap, -infinity), std::nextafter(wrap, infinity),
+        -wrap, std::nextafter(-wrap, -infinity), std::nextafter(-wrap, infinity), 11.03125,
+    };
+    const std::array<std::array<double, 2>, 4> columns{{
+        {1.25, -2.5}, {-0.0, 0.0}, {-0.5, -0.75},
+        {std::nextafter(wrap, infinity), std::nextafter(-wrap, -infinity)},
+    }};
+    constexpr double sentinel = 1234567.25;
+    for (std::size_t configuration = 0; configuration < samplers.size(); ++configuration) {
+        const auto& sampler = samplers[configuration];
+        for (const auto& column : columns) {
+            // 使用不同 Y 值交替扩容、缩容并复用同一线程的缓冲区。
+            std::size_t repetition = 0;
+            for (const std::size_t count : {0u, 49u, 1u, 3u, 4u, 5u, 49u, 4u}) {
+                INFO("configuration=", configuration, " count=", count, " repetition=", repetition);
+                std::array<double, 49> x{}, y{}, z{}, batch{}, scalar{};
+                std::array<double, 51> actual;
+                actual.fill(sentinel);
+                x.fill(column[0]); z.fill(column[1]);
+                for (std::size_t i = 0; i < y.size(); ++i)
+                    y[i] = coordinates[(i * 7 + repetition) % coordinates.size()];
+                const auto original_y = y;
+                sample_batch(sampler, x.data(), y.data(), z.data(), count, batch.data());
+                sample_y_array(sampler, column[0], y.data(), column[1], count, actual.data() + 1);
+                sample_batch_scalar(sampler, x.data(), y.data(), z.data(), count, scalar.data());
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto expected = std::bit_cast<std::uint64_t>(sample(sampler, x[i], y[i], z[i]));
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == expected);
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == std::bit_cast<std::uint64_t>(batch[i]));
+                    CHECK(std::bit_cast<std::uint64_t>(actual[i + 1]) == std::bit_cast<std::uint64_t>(scalar[i]));
+                }
+                for (std::size_t i = 0; i < y.size(); ++i)
+                    CHECK(std::bit_cast<std::uint64_t>(y[i]) == std::bit_cast<std::uint64_t>(original_y[i]));
+                CHECK(actual.front() == sentinel);
+                for (std::size_t i = count + 1; i < actual.size(); ++i) CHECK(actual[i] == sentinel);
+                ++repetition;
+            }
+        }
+    }
+}
 
 TEST_CASE("octave: zero octaves returns 0") {
     OctavePerlinNoiseSampler s{};

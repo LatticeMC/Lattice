@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <bit>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -917,6 +918,119 @@ TEST_CASE("density compiler: batch noise kernels match point-order oracle includ
             }
             CHECK(actual.execution_stats->compiled_noise_batches > 0);
             CHECK(actual.execution_stats->compiled_noise_points >= 7);
+        }
+    }
+}
+
+TEST_CASE("density compiler: four-lane Y arrays preserve transformed noise coordinates and bits") {
+    namespace noise = lattice::world::gen::noise;
+    std::array<noise::PerlinNoiseSampler, 3> octaves{};
+    for (std::size_t o = 0; o < octaves.size(); ++o) {
+        octaves[o].origin_x = 0.5 + static_cast<double>(o) * 0.125;
+        octaves[o].origin_y = -0.25 - static_cast<double>(o) * 0.375;
+        octaves[o].origin_z = 0.75 + static_cast<double>(o) * 0.25;
+        for (int i = 0; i < 256; ++i)
+            octaves[o].permutation[i] = static_cast<std::uint8_t>((i * 23) ^ (0x31 + o * 17));
+    }
+    const std::array<double, 3> amplitudes{0.0, -0.5, 0.25};
+    const noise::OctavePerlinNoiseSampler first{octaves.data(), amplitudes.data(), 3, 0.123, 0.75};
+    const noise::OctavePerlinNoiseSampler second{octaves.data(), amplitudes.data(), 3, 0.5, -1.125};
+    const noise::DoublePerlinNoiseSampler sampler{first, second, 1.125};
+    const std::array<double, 4> ys{-7.125, 0.25, -0.0, 3.7};
+    for (const auto kind : {NodeKind::kNoise, NodeKind::kShiftA, NodeKind::kShiftB,
+                            NodeKind::kShift, NodeKind::kShiftedNoise, NodeKind::kWeirdScaledSampler}) {
+        // 覆盖变换后定 X/Z、单轴变化，以及位模式不同的正负零。
+        for (int scenario = 0; scenario < 4; ++scenario) {
+            INFO("kind=", static_cast<int>(kind), " scenario=", scenario);
+            NodeArena arena;
+            const auto y_source = gradient(arena);
+            Node n{}; n.kind = kind; n.noise_ptr = &sampler; n.d0 = 0.123; n.d1 = 0.234;
+            n.a = constant(arena, scenario == 3 ? -0.0 : 0.125);
+            n.b = constant(arena, 0.375);
+            n.c = constant(arena, scenario == 3 ? -0.0 : -0.25);
+            if (kind == NodeKind::kShiftedNoise) {
+                if (scenario == 1) n.a = y_source;
+                if (scenario == 2) n.c = y_source;
+            }
+            if (kind == NodeKind::kWeirdScaledSampler) {
+                n.d0 = 0.0;
+                if (scenario == 1 || scenario == 2) n.a = y_source;
+            }
+            const auto root = arena.push(n);
+            const auto compiled = dfc::compile(arena, root); REQUIRE(compiled);
+            CHECK(compiled.program.opaque_count() == 0);
+            dfc::BatchScratch scratch;
+            CacheState state; state.resize_for(arena);
+            REQUIRE(state.set_execution_stats_enabled(true));
+            for (const auto backend : {dfc::BatchBackend::kAuto, dfc::BatchBackend::kScalar}) {
+                for (std::size_t repetition = 0; repetition < 2; ++repetition) {
+                    std::array<Context, 4> points;
+                    std::array<double, 4> x{}, y{}, z{}, scales{}, batch{}, output{};
+                    for (std::size_t i = 0; i < points.size(); ++i) {
+                        const double point_y = ys[(i + repetition) % ys.size()];
+                        double point_x = 1.25, point_z = -4.5;
+                        if (kind != NodeKind::kShiftedNoise && kind != NodeKind::kWeirdScaledSampler) {
+                            if (scenario == 1) point_x += static_cast<double>(i) * 0.125;
+                            if (scenario == 2) point_z -= static_cast<double>(i) * 0.25;
+                        }
+                        if (scenario == 3) {
+                            point_x = i % 2 == 0 ? -0.0 : 0.0;
+                            point_z = i % 2 == 0 ? 0.0 : -0.0;
+                        }
+                        points[i] = Context{point_x, point_y, point_z, &state};
+                        scales[i] = 1.0;
+                        switch (kind) {
+                            case NodeKind::kShiftA:
+                                x[i] = point_x * 0.25; y[i] = 0.0; z[i] = point_z * 0.25; scales[i] = 4.0; break;
+                            case NodeKind::kShiftB:
+                                x[i] = point_z * 0.25; y[i] = point_x * 0.25; z[i] = 0.0; scales[i] = 4.0; break;
+                            case NodeKind::kShift:
+                                x[i] = point_x * 0.25; y[i] = point_y * 0.25; z[i] = point_z * 0.25; scales[i] = 4.0; break;
+                            case NodeKind::kShiftedNoise: {
+                                const double a = scenario == 1 ? evaluate_node(arena, y_source, points[i])
+                                    : (scenario == 3 ? -0.0 : 0.125);
+                                const double c = scenario == 2 ? evaluate_node(arena, y_source, points[i])
+                                    : (scenario == 3 ? -0.0 : -0.25);
+                                x[i] = point_x * n.d0 + a;
+                                y[i] = point_y * n.d1 + 0.375;
+                                z[i] = point_z * n.d0 + c;
+                                break;
+                            }
+                            case NodeKind::kWeirdScaledSampler: {
+                                const double a = scenario == 1 || scenario == 2
+                                    ? evaluate_node(arena, y_source, points[i]) : (scenario == 3 ? -0.0 : 0.125);
+                                scales[i] = a < -0.5 ? 0.75 : a < 0.0 ? 1.0 : a < 0.5 ? 1.5 : 2.0;
+                                x[i] = point_x / scales[i]; y[i] = point_y / scales[i]; z[i] = point_z / scales[i];
+                                break;
+                            }
+                            default:
+                                x[i] = point_x * n.d0; y[i] = point_y * n.d1; z[i] = point_z * n.d0; break;
+                        }
+                    }
+                    const auto original_points = points;
+                    bool fixed_xz = true;
+                    for (std::size_t i = 1; i < points.size(); ++i)
+                        fixed_xz &= bits(x[i]) == bits(x[0]) && bits(z[i]) == bits(z[0]);
+                    const bool expected_fixed = scenario == 0 || (kind == NodeKind::kShiftB && scenario == 1);
+                    CHECK(fixed_xz == expected_fixed);
+                    noise::sample_batch(sampler, x.data(), y.data(), z.data(), points.size(), batch.data());
+                    const auto batches_before = state.execution_stats->compiled_noise_batches;
+                    const auto points_before = state.execution_stats->compiled_noise_points;
+                    dfc::evaluate_batch(compiled.program, arena, points.data(), points.size(), output.data(), scratch, backend);
+                    CHECK(state.execution_stats->compiled_noise_batches == batches_before + 1);
+                    CHECK(state.execution_stats->compiled_noise_points == points_before + 4);
+                    for (std::size_t i = 0; i < points.size(); ++i) {
+                        const double expected = kind == NodeKind::kWeirdScaledSampler
+                            ? std::abs(batch[i]) * scales[i] : batch[i] * scales[i];
+                        CHECK(bits(output[i]) == bits(expected));
+                        CHECK(bits(output[i]) == bits(evaluate_node(arena, root, points[i])));
+                        CHECK(bits(points[i].x) == bits(original_points[i].x));
+                        CHECK(bits(points[i].y) == bits(original_points[i].y));
+                        CHECK(bits(points[i].z) == bits(original_points[i].z));
+                        CHECK(points[i].cache == original_points[i].cache);
+                    }
+                }
+            }
         }
     }
 }

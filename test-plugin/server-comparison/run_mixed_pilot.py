@@ -12,6 +12,7 @@ import subprocess
 import time
 
 import run_comparison as common
+import fluid_workload
 
 
 def require(condition, reason):
@@ -80,9 +81,33 @@ def capture_livestock(command, expected_count=768):
     return census, diagnostics
 
 
+def density_snapshot(command):
+    reply = command("lattice density status")
+    fields = reply.split()
+    require("enabled=true" in fields and "stats=true" in fields, "Native density or statistics disabled: " + reply)
+    counts = {}
+    for key in ("slice", "sliceBatch", "cell", "columnBatch"):
+        matches = re.findall(rf"(?:^|\s){key}=(\d+)/(\d+)(?=\s|$)", reply)
+        require(len(matches) == 1, "Missing or ambiguous native density counters: " + reply)
+        counts[key] = int(matches[0][0])
+    return dict(reply=reply, counts=counts)
+
+
+def verify_density_progress(before, after):
+    changes = {k: value - before["counts"][k] for k, value in after["counts"].items()}
+    require(all(value >= 0 for value in changes.values()) and changes["slice"] > 0,
+            f"Native density slice evaluation did not advance consistently: {changes}")
+    return changes
+
+
 def run(args, profile):
     entity_profile = profile in ("mixed", "generic")
     generic = profile == "generic"
+    fluid_load = getattr(args, "fluid_load", False)
+    native_density = getattr(args, "native_density", False)
+    require(not native_density or (profile == "worldgen" and args.native),
+            "Native density benchmarking requires worldgen and an explicit native library")
+    require(not fluid_load or generic, "The optional fluid workload requires the generic profile")
     livestock_count = 3072 if generic else 768
     equipment_count = 4096 if generic else 512
     directory = common.checked_new(args.output / profile)
@@ -93,6 +118,8 @@ def run(args, profile):
             shutil.copytree(snapshot / name, directory / name)
     for name in ("eula.txt", "bukkit.yml", "purpur.yml", "spigot.yml", "lattice.yml"):
         shutil.copy2(snapshot / name, directory / name)
+    if fluid_load:
+        fluid_workload.install_predicate(directory)
     (directory / "plugins").mkdir()
     for name, source in (("server.jar", args.jar), ("plugins/test-plugin.jar", args.plugin)):
         shutil.copy2(source, directory / name)
@@ -115,6 +142,8 @@ def run(args, profile):
     flags = [str(java), "-Xms2g", "-Xmx3g", "-XX:+UseG1GC", "--enable-native-access=ALL-UNNAMED",
              "-Dlattice.native.download=false", "-Dlattice.schedulingBenchmark=true", "-Dlattice.equipmentWorkload=true",
              "-Dlattice.brainPoiBenchmark=true", "-Dlattice.entityStressSeed=8097351", "-Dterminal.ansi=false"]
+    if native_density:
+        flags.extend(("-Dlattice.nativeDensityFunction=true", "-Dlattice.nativeDensityFunctionStats=true"))
     if args.native:
         dll = directory / "lattice.dll"
         shutil.copy2(args.native, dll)
@@ -142,6 +171,8 @@ def run(args, profile):
             result["version"] = next(line for line in log().splitlines() if "This server is running" in line)
             if args.native:
                 require("Lattice native library loaded" in log(), "Lattice native initialization failed")
+            if native_density:
+                require("NativeDensityFunction enabled=true" in log(), "Native density evaluation did not enable")
             if entity_profile:
                 attached = command("brainpoibench attach")
                 require("state=ready" in attached, "POI fixture attach failed")
@@ -166,6 +197,9 @@ def run(args, profile):
                     require("Successfully filled" in reply, reply)
                 command(f"entitystress start 0 0 16 600 0 spread 0 false false {livestock_count}")
                 wait_for(lambda: "phase=running" in command("entitystress status"), [server], 120, "livestock prepare")
+                if fluid_load:
+                    result["fluidPreparation"] = fluid_workload.prepare(command)
+                    result["fluidChecks"] = {}
                 # EntityStress pins midnight during setup. Restore work time afterwards.
                 phase = command("brainpoibench phase work")
                 require(phase.startswith("phase=work "), phase)
@@ -245,10 +279,14 @@ def run(args, profile):
                 for mode in ("stable", "churn"):
                     if generic:
                         verify_no_villagers(mode + "Before")
+                    if fluid_load:
+                        result["fluidChecks"][mode + "Before"] = fluid_workload.capture(command)
                     reply = command("equipmentworkload start " + mode)
                     require("started" in reply, reply)
                     before = common.verify_equipment(command("equipmentworkload status"), count=equipment_count, mode=mode)
                     measure(mode)
+                    if fluid_load:
+                        result["fluidChecks"][mode + "After"] = fluid_workload.capture(command)
                     after = common.verify_equipment(command("equipmentworkload status"), count=equipment_count, mode=mode)
                     ticks = int(after["workTicks"]) - int(before["workTicks"])
                     mutations = int(after["mutations"]) - int(before["mutations"])
@@ -288,6 +326,8 @@ def run(args, profile):
                 command("minecraft:save-all flush")
                 before = saved_chunks(directory / "world")
                 result["initialChunks"] = len(before)
+                if native_density:
+                    result["nativeDensityBefore"] = density_snapshot(command)
                 reply = command("minecraft:jfr start")
                 require("JFR profiling started" in reply, reply)
                 def explore():
@@ -299,6 +339,10 @@ def run(args, profile):
                 measure("exploration", explore)
                 result["jfrStop"] = command("minecraft:jfr stop")
                 require("Failed" not in result["jfrStop"], result["jfrStop"])
+                if native_density:
+                    result["nativeDensityAfter"] = density_snapshot(command)
+                    result["nativeDensityDelta"] = verify_density_progress(
+                        result["nativeDensityBefore"], result["nativeDensityAfter"])
             started = time.monotonic_ns()
             result["flushReply"] = command("minecraft:save-all flush")
             result["flushWallMs"] = (time.monotonic_ns() - started) / 1e6
@@ -349,9 +393,15 @@ def main():
     parser.add_argument("--ticks", type=int, default=400)
     parser.add_argument("--settle", type=int, default=100)
     parser.add_argument("--profiles", nargs="+", choices=("mixed", "generic", "worldgen"), default=("mixed", "worldgen"))
+    parser.add_argument("--fluid-load", action="store_true", help="Add water only to an explicit generic-only campaign")
+    parser.add_argument("--native-density", action="store_true", help="Enable the existing native density-function gate in a worldgen comparison")
     args = parser.parse_args()
     if not (1024 <= args.port < 65535 and args.ticks >= 240 and args.settle >= 20 and len(set(args.profiles)) == len(args.profiles)):
         parser.error("Require valid loopback ports, distinct profiles, at least 240 measured and 20 settling ticks")
+    if args.fluid_load and args.profiles != ["generic"]:
+        parser.error("--fluid-load requires --profiles generic")
+    if args.native_density and (args.profiles != ["worldgen"] or not args.native):
+        parser.error("--native-density requires --profiles worldgen and --native")
     args.output = common.checked_new(args.output)
     args.output.mkdir(parents=True)
     for profile in args.profiles:
